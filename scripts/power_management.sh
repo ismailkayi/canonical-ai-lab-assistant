@@ -55,7 +55,7 @@ power_instance_action() {
 apply_workspace_power() {
     local ws="$1"
     local prefix="${ws//_/-}-node-"
-    local line="" inst="" state="" count=0
+    local inst="" state="" count=0
 
     while IFS=, read -r inst state; do
         [[ -n "${inst}" ]] || continue

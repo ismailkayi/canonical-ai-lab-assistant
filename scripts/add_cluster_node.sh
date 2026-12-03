@@ -16,7 +16,6 @@
 
 set -euo pipefail
 
-CYAN='\033[0;36m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
@@ -40,7 +39,6 @@ ROOT_DISK_GIB=""
 CEPH_DISK_GIB=""
 CEPH_DISKS_PER_NODE=""
 LOCAL_DISK_GIB=""
-SSH_KEY_PATH="$HOME/.ssh/id_rsa_lab"
 EXPECTED_STATE_LINEAGE=""
 EXPECTED_STATE_SERIAL=""
 EXPECTED_CURRENT_NODES=""
@@ -60,7 +58,7 @@ for arg in "$@"; do
         --ceph-disk-gib=*)      CEPH_DISK_GIB="${arg#*=}" ;;
         --ceph-disks-per-node=*) CEPH_DISKS_PER_NODE="${arg#*=}" ;;
         --local-disk-gib=*)     LOCAL_DISK_GIB="${arg#*=}" ;;
-        --ssh-key=*)            SSH_KEY_PATH="${arg#*=}" ;;
+        --ssh-key=*)            : ;;  # accepted for CLI compatibility; cluster inherits saved key
         --expected-state-lineage=*) EXPECTED_STATE_LINEAGE="${arg#*=}" ;;
         --expected-state-serial=*) EXPECTED_STATE_SERIAL="${arg#*=}" ;;
         --expected-current-nodes=*) EXPECTED_CURRENT_NODES="${arg#*=}" ;;

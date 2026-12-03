@@ -6,7 +6,6 @@ set -euo pipefail
 # -----------------------------------------------------------------------
 # Colors & helpers
 # -----------------------------------------------------------------------
-CYAN='\033[0;36m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
@@ -25,7 +24,6 @@ print_section() { echo ""; print_divider; echo "$1"; print_divider; }
 # Defaults
 # -----------------------------------------------------------------------
 WORKSPACE=""
-AUTO_APPROVE=false
 EXPECTED_STATE_LINEAGE=""
 EXPECTED_STATE_SERIAL=""
 EXPECTED_CURRENT_NODES=""
@@ -37,7 +35,7 @@ EXPECTED_TARGET_NODES=""
 for arg in "$@"; do
     case "${arg}" in
         --workspace=*)  WORKSPACE="${arg#*=}" ;;
-        --auto-approve) AUTO_APPROVE=true ;;
+        --auto-approve) : ;;
         --expected-state-lineage=*) EXPECTED_STATE_LINEAGE="${arg#*=}" ;;
         --expected-state-serial=*) EXPECTED_STATE_SERIAL="${arg#*=}" ;;
         --expected-current-nodes=*) EXPECTED_CURRENT_NODES="${arg#*=}" ;;
