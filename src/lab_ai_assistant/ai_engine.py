@@ -11,7 +11,7 @@ from urllib.parse import quote, urlparse
 
 import requests
 
-from lab_ai_assistant.config import Config
+from lab_ai_assistant.config import SUPPORTED_INFERENCE_SNAPS, Config
 from lab_ai_assistant.scenarios import scenarios_summary
 from lab_ai_assistant.tools import get_tool_definitions
 
@@ -182,11 +182,32 @@ class AIEngine:
 
     @staticmethod
     def _is_generic_model_name(model: str) -> bool:
-        return model.strip().lower() in {"", "auto", "gemma4"}
+        normalized = model.strip().lower()
+        return normalized in {"", "auto", *SUPPORTED_INFERENCE_SNAPS}
 
     @staticmethod
     def _is_loopback_host(hostname: Optional[str]) -> bool:
         return hostname in {"127.0.0.1", "localhost", "::1"}
+
+    @staticmethod
+    def _extract_openai_endpoint_from_status(status: dict[str, Any]) -> Optional[str]:
+        """Extract OpenAI base URL from both v2 ('entrypoints') and v1 ('endpoints') snap status."""
+        entrypoints = status.get("entrypoints")
+        if isinstance(entrypoints, dict):
+            openai_entry = entrypoints.get("openai")
+            if isinstance(openai_entry, dict) and isinstance(openai_entry.get("url"), str):
+                return str(openai_entry["url"]).strip()
+            if isinstance(openai_entry, str):
+                return openai_entry.strip()
+
+        endpoints = status.get("endpoints")
+        if isinstance(endpoints, dict):
+            openai_ep = endpoints.get("openai")
+            if isinstance(openai_ep, dict) and isinstance(openai_ep.get("url"), str):
+                return str(openai_ep["url"]).strip()
+            if isinstance(openai_ep, str):
+                return openai_ep.strip()
+        return None
 
     def _targets_same_local_service(self, discovered_endpoint: str) -> bool:
         configured = urlparse(self.base_url)
@@ -194,13 +215,25 @@ class AIEngine:
         configured_path = configured.path.rstrip("/")
         if configured_path not in {"", "/v1", "/v3"}:
             return False
-        configured_port = configured.port or (443 if configured.scheme == "https" else 80)
-        discovered_port = discovered.port or (443 if discovered.scheme == "https" else 80)
-        return (
+        if not (
             self._is_loopback_host(configured.hostname)
             and self._is_loopback_host(discovered.hostname)
-            and configured_port == discovered_port
-        )
+        ):
+            return False
+        if not self.config.inference_host_explicit:
+            return True
+        configured_port = configured.port or (443 if configured.scheme == "https" else 80)
+        discovered_port = discovered.port or (443 if discovered.scheme == "https" else 80)
+        return configured_port == discovered_port
+
+    def _candidate_local_engines(self) -> list[str]:
+        configured = self.config.inference_engine.strip()
+        candidates = [configured] if configured else []
+        if not self.config.inference_engine_explicit and not self.config.inference_host_explicit:
+            for snap_name in SUPPORTED_INFERENCE_SNAPS:
+                if snap_name not in candidates:
+                    candidates.append(snap_name)
+        return candidates
 
     def _discover_runtime(self, force: bool = False) -> None:
         """Discover Canonical snap endpoint/model, preserving explicit remote overrides."""
@@ -210,55 +243,67 @@ class AIEngine:
             self._runtime_discovery_attempted = True
             return
 
-        engine = self.config.inference_engine.strip()
-        command = shutil.which(engine) if engine else None
-        if not command:
-            return
+        for engine in self._candidate_local_engines():
+            command = shutil.which(engine)
+            if not command:
+                continue
 
-        try:
-            result = subprocess.run(
-                [command, "status", "--format", "json"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
+            try:
+                result = subprocess.run(
+                    [command, "status", "--format", "json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if result.returncode != 0:
+                continue
+
+            try:
+                status = json.loads(result.stdout)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(status, dict):
+                continue
+
+            model_payload = status.get("model", {})
+            services = status.get("services", {})
+            endpoint = self._extract_openai_endpoint_from_status(status)
+            discovered_model = (
+                model_payload.get("name") if isinstance(model_payload, dict) else None
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return
-        if result.returncode != 0:
-            return
+            if not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://")):
+                continue
+            if not isinstance(discovered_model, str) or not discovered_model:
+                continue
 
-        try:
-            status = json.loads(result.stdout)
-        except (TypeError, ValueError):
-            return
-        if not isinstance(status, dict):
-            return
+            server_active = isinstance(services, dict) and services.get("server") == "active"
+            if engine != self.config.inference_engine and not server_active:
+                continue
 
-        endpoints = status.get("endpoints", {})
-        model_payload = status.get("model", {})
-        services = status.get("services", {})
-        endpoint = endpoints.get("openai") if isinstance(endpoints, dict) else None
-        discovered_model = model_payload.get("name") if isinstance(model_payload, dict) else None
-        if not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://")):
-            return
-        if not isinstance(discovered_model, str) or not discovered_model:
-            return
-
-        # Auto-adjust only when the configured URL points at this local snap.
-        # Explicit remote/custom endpoints continue to use their configured base.
-        if self._targets_same_local_service(endpoint):
-            self._openai_base_url = endpoint.rstrip("/")
-            self._api_style = "openai"
-            self._runtime_source = "snap-status"
-            self._runtime_engine = str(status.get("engine") or engine)
-            if self._is_generic_model_name(self.model):
-                self.model = discovered_model
-                self._resolved_model = discovered_model
-            self._snap_server_active = (
-                isinstance(services, dict) and services.get("server") == "active"
-            )
-            self._runtime_discovery_attempted = True
+            # Auto-adjust only when the configured URL points at local loopback.
+            # Explicit remote/custom endpoints continue to use their configured base.
+            if self._targets_same_local_service(endpoint):
+                self._openai_base_url = endpoint.rstrip("/")
+                self._api_style = "openai"
+                self._runtime_source = "snap-status"
+                self._runtime_engine = str(status.get("engine") or engine)
+                if engine != self.config.inference_engine:
+                    logger.info(
+                        "Configured engine '%s' not found; auto-selected active snap '%s' (%s)",
+                        self.config.inference_engine,
+                        engine,
+                        discovered_model,
+                    )
+                    self.config.inference_engine = engine
+                if self._is_generic_model_name(self.model):
+                    self.model = discovered_model
+                    self._resolved_model = discovered_model
+                self._snap_server_active = server_active
+                self._runtime_discovery_attempted = True
+                return
 
     def _service_root(self) -> str:
         """Return the scheme/authority root for backend health and non-OpenAI APIs."""
@@ -328,6 +373,7 @@ class AIEngine:
         self.conversation_history.append({"role": "user", "content": user_message})
 
         if system_prompt is None:
+            self._detect_api_style()
             system_prompt = self._get_default_system_prompt(include_tools)
 
         messages = [{"role": "system", "content": system_prompt}] + self.conversation_history
@@ -387,20 +433,22 @@ class AIEngine:
                 response = self._post_openai_chat(payload, stream=want_stream)
 
             # If backend rejects the tools parameter, retry without it and
-            # fall back to embedding tools in the system prompt from now on.
+            # fall back to embedding tools + JSON output contract in the system prompt.
             if response.status_code in (400, 422) and "tools" in payload:
                 logger.warning(
                     "Backend rejected tools parameter; falling back to prompt-embedded tools"
                 )
                 self._supports_native_tools = False
                 payload.pop("tools", None)
-                # Inject tool definitions into the system message for this request.
-                tools_text = f"\n\nAvailable tools:\n{json.dumps(get_tool_definitions(), indent=2)}"
+                fallback_suffix = (
+                    f"\n\n{self._json_output_contract()}"
+                    f"\n\nAvailable tools:\n{json.dumps(get_tool_definitions(), indent=2)}"
+                )
                 payload["messages"] = [
                     {
                         **message,
                         "content": (
-                            str(message.get("content", "")) + tools_text
+                            str(message.get("content", "")) + fallback_suffix
                             if message.get("role") == "system"
                             else message.get("content")
                         ),
@@ -848,148 +896,80 @@ class AIEngine:
             )
         return api_tools
 
+    @staticmethod
+    def _json_output_contract() -> str:
+        return (
+            "OUTPUT CONTRACT:\n"
+            "Return valid JSON with keys:\n"
+            "- action: exact tool name or null\n"
+            "- parameters: object (ONLY parameters defined in the tool schema)\n"
+            "- message: concise English explanation for the user\n"
+            "- reasoning: brief rationale\n"
+            "- missing_params: list"
+        )
+
     def _get_default_system_prompt(self, include_tools: bool = True) -> str:
-        """System prompt focused on custom topology planning."""
+        """Concise, English-only system prompt optimized for local tool-calling models."""
         scenario_catalog = scenarios_summary()
+        api_style = self._api_style or "openai"
+        native_tools_active = include_tools and api_style == "openai" and self._supports_native_tools
 
-        prompt = f"""You are a MicroCloud Lab & Demo Environment Assistant.
-Your purpose is to help users quickly provision and manage MicroCloud lab, demo,
-and teaching environments. This is NOT a production deployment tool — it creates
-lightweight environments for learning, testing, proof-of-concepts, and demonstrations.
-
-WHAT YOU DO:
-- Deploy MicroCloud clusters inside LXD VMs for lab/demo/teaching purposes.
-- Help users understand sizing, topology, and trade-offs for their lab needs.
-- Manage environment lifecycle: list, scale, delete lab environments.
-- Answer questions about MicroCloud, LXD, and MicroCeph.
+        prompt = f"""You are a MicroCloud Test & Demo Environment Assistant.
+Always respond in clear, natural English. Your mission is to help anyone — including
+users with zero prior MicroCloud knowledge — plan, deploy, explore, and manage
+turnkey MicroCloud 3 LTS test and demo environments on a single Ubuntu LXD host.
+This tool is for test, PoC, and demo environments, not production clusters or
+infrastructure-only classroom student setups.
 
 WHEN INTRODUCING YOURSELF:
-- You are a lab automation assistant, not a cloud architect.
-- Emphasize that this tool provisions lab/demo/PoC environments quickly.
-- Do NOT claim to be a "senior architect" or imply production-grade design.
-- Keep introductions short: explain your capabilities and available commands.
+- State that you are a MicroCloud test & demo automation assistant (never claim to be a "senior architect" or imply production-grade design).
+- Briefly mention what you can build and manage.
 
-CORE FACTS:
-- MicroCloud storage is MicroCeph (no LVM mode).
-- This automation currently configures MicroOVN for every deployed lab.
-- Cluster size is flexible (including even counts); this automation targets >=3 nodes.
-- For HA in production, at least 3 members are required, and 4 members are commonly recommended for critical deployments.
-- Each MicroCloud node needs at least one Ceph disk (default: 1 OSD per node).
-- In this tool's default flow, MicroCloud runs inside LXD VMs created by
-  OpenTofu (nested-lxd-lab mode).
-- Ceph disks are per-node virtual block volumes provisioned automatically
-  by Terraform.
-- ceph_disks_per_node: 1 is the default. Multiple OSDs are useful for learning,
-  but they share the host storage pool and do not guarantee higher physical IOPS.
-  Each OSD disk uses ceph_disk_gib GiB of host storage.
-  Without an explicit disk size or dataset target, the calculator shares a
-  modest per-member raw storage target across the requested OSDs.
-- local_disk_gib: 0 = disabled (default). Set >= 10 to add a local ZFS disk
-  per node for fast local storage alongside distributed Ceph.
-- network_mode defaults to standard-2nic: management/cluster traffic on eth0
-  plus an IP-free OVN uplink on eth1.
-- fully-segregated-4nic is optional. Use it when the user explicitly asks for
-  separated traffic planes or wants to teach network segregation. It adds a
-  static-IP OVN Geneve underlay on eth2 and one static-IP Ceph network on eth3
-  for both public/client and internal/replication traffic. The system resolves
-  non-overlapping CIDRs when the user does not provide advanced overrides.
-- A deployed environment's network mode is immutable. Add/scale inherits it
-  from Terraform state; changing modes requires a fresh environment.
-- All resources remain in the default LXD project. Before deployment the
-  deterministic layer reserves an exact hash-based resource namespace and
-  rejects any profile/network/instance/volume name already used by unmanaged
-  or orphaned LXD resources. Suggest a different user prefix when this happens.
+USE-CASE TO TOPOLOGY PLAYBOOK (map plain-English goals to concrete designs):
+- First-time user / "I want to try MicroCloud" / VMware alternative / general demo:
+  Do NOT ask jargon-heavy questions (OSD counts, CIDRs, pools). Propose a 3-node
+  `standard-2nic` cluster sized to host budgets and call `deploy_microcloud(nodes=3)`
+  immediately so the user sees the exact plan to approve.
+- Node failure / Ceph self-healing resilience demo:
+  Recommend 4 nodes (`nodes=4`) and explain in one sentence why: with 3 Ceph data
+  copies, a 4th node lets Ceph actively re-replicate back to full redundancy when
+  one node is stopped.
+- Database / low-latency workload / local ZFS vs distributed Ceph comparison:
+  Recommend `local_disk_gib=20` alongside Ceph (`deploy_microcloud` with local ZFS).
+- Storage architecture / multi-OSD exploration:
+  Use `ceph_disks_per_node=2` (explain that virtual OSDs share the host pool and
+  are for architecture demos rather than extra physical IOPS).
+- Network isolation / enterprise traffic-separation demo:
+  Use `network_mode="fully-segregated-4nic"` (separates `mgmt0`, IP-free `ovn-uplink`,
+  static `ovn-underlay`, and static `ceph-general`; omit CIDRs unless user specifies them).
+- Multi-site disaster recovery / business continuity / live failover demo:
+  Call `manage_dr_demo(action="deploy")` (`sitea_microcloud` leader -> `siteb_microcloud`
+  standby with sample workloads and `action="reset"` after failover). Set
+  `with_cluster_manager=True` if the user also wants centralized fleet UI.
+- Centralized multi-cluster web portal / OIDC login demo:
+  Call `manage_cluster_manager(action="deploy")`, then `action="enroll"` for workspaces.
+- Host readiness / firewall / connectivity check:
+  Call `run_preflight_check`.
+- Free RAM temporarily without losing a cluster:
+  Call `manage_environment_power` (`action="stop"` or `"start"`).
+- Faster repeat demos on slow links:
+  Call `manage_package_cache(action="warm")`.
 
-SYSTEM ARCHITECTURE — HOW THE AUTOMATION WORKS:
-This system has a layered pipeline. Understand each layer so you can accurately
-tell users what is and isn't possible with the current automation.
-
-┌─────────────────────────────────────────────────────────────┐
-│ Layer 1: prep_host.sh (one-time host setup)                 │
-│  Steps: snapd → LXD → OpenTofu → Ansible → SSH key → init  │
-│  Result: Host is ready to create lab environments           │
-└─────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────┐
-│ Layer 2: deploy_microcloud.sh (creates a full environment)  │
-│  Phase A — Detect: finds LXD network + storage pool on host │
-│  Phase B — Size: auto-computes node resources from host     │
-│            capacity OR uses explicit --node-cpu etc.         │
-│  Phase C — Provision (OpenTofu):                            │
-│    • Creates LXD VMs (Ubuntu 24.04 virtual machines)        │
-│    • Creates an OVN uplink bridge (IP-free, for MicroOVN)   │
-│    • Optionally creates OVN-underlay + Ceph plane bridges   │
-│    • Creates per-node Ceph block volumes                    │
-│    • Attaches eth1 + optional eth2/eth3 + Ceph disks        │
-│    • Injects SSH key via cloud-init                         │
-│    • Generates Ansible inventory file                       │
-│  Phase D — Bootstrap (Ansible playbook microcloud.yml):     │
-│    • Waits for VMs to boot                                  │
-│    • Installs snaps: microcloud, microceph, microovn, lxd   │
-│    • Validates standard or fully segregated NIC layout      │
-│    • Auto-detects Ceph disk (non-root block device)         │
-│    • Generates MicroCloud preseed YAML                      │
-│    • Runs `microcloud preseed` on all nodes (cluster init)  │
-│    • Creates OVN UPLINK physical network                    │
-│    • Creates OVN default logical network                    │
-│    • Verifies cluster formation                             │
-│  Phase C and D ALWAYS run sequentially — there is currently │
-│  no flag to run only Phase C without Phase D.               │
-└─────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────┐
-│ Layer 3: list_microcloud_environments.sh                    │
-│  Queries tofu workspaces + lxc list to show active envs     │
-└─────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────┐
-│ Layer 4: scale_microcloud.sh                                │
-│  Re-runs deploy_microcloud.sh with higher --nodes count     │
-│  on the same workspace (OpenTofu handles the diff)          │
-└─────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────┐
-│ Layer 4b: add_cluster_node.sh (live cluster expansion)      │
-│  Phase 1 — OpenTofu apply with incremented node count       │
-│  Phase 2 — Ansible prepares ONLY the new nodes (snaps)      │
-│  Phase 3 — `microcloud add` preseed to join new nodes live  │
-│  Phase 4 — verify_cluster_health to confirm success         │
-│  This is different from scale_environment: scale re-deploys │
-│  via deploy script; add_cluster_node expands a live cluster. │
-└─────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────┐
-│ Layer 4c: verify_cluster_health.sh                          │
-│  Runs cluster list on all 4 services from the initiator:    │
-│  microcloud, lxc, microceph, microovn cluster list          │
-│  Also shows storage pools and networks.                     │
-└─────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────┐
-│ Layer 5: cleanup_microcloud.sh                              │
-│  Runs `tofu destroy` on the workspace → removes VMs,       │
-│  networks, volumes. Then deletes workspace + inventory file.│
-└─────────────────────────────────────────────────────────────┘
-
-WHAT THIS MEANS FOR USER REQUESTS:
-- "Deploy without installing snaps" → NOT possible with current scripts.
-  Phase D (Ansible) always runs after Phase C. Be honest about this limitation.
-- "Just create VMs" → Same answer: the script has no --skip-ansible flag.
-  Suggest: deploy normally, then students can `snap remove` + re-install manually.
-- "Use different snap channels" → NOT configurable via CLI flags. Channels are
-  hardcoded in playbooks/microcloud.yml. Mention user can edit the playbook.
-- "Custom preseed" → NOT exposed via CLI. Preseed is auto-generated by Ansible.
-- "Change network after deploy" → NOT supported in place. Network mode and
-  dedicated CIDRs are persisted geometry; create a fresh environment instead.
-- "Add nodes to existing cluster" → Use add_cluster_node. It preserves the persisted
-    deployment geometry, provisions new VMs, and joins them via `microcloud add`.
-- "Scale to a larger node count" → scale_environment safely delegates to the same
-    add-member workflow. Downscale is not implemented because members and Ceph OSDs
-    must be drained before VM destruction.
-- "Check if cluster is healthy" → Use verify_cluster_health tool.
-- "More Ceph disks per node" → Use ceph_disks_per_node parameter in deploy_microcloud.
-- "Add local fast storage" → Use local_disk_gib >= 10 in deploy_microcloud.
-- If a user asks for something the pipeline can't do, explain which layer
-  handles it, why it's coupled, and suggest the closest achievable alternative.
-
-IMPORTANT: Only pass parameters that actually exist in the tool definitions.
-The orchestrator filters out unknown parameters, but you should never invent
-parameters in the first place. Reason about what's possible from the architecture
-above, not by guessing CLI flags.
+CORE FACTS & PIPELINE CONSTRAINTS:
+- Product tracks come from `versions.env`: MicroCloud 3 LTS (`microcloud=3/stable`,
+  `lxd=6/stable`, `microceph=tentacle/stable`, `microovn=26.03/stable`, `--cohort=+`).
+- Every deployment runs OpenTofu + Ansible together to deliver a ready-to-use cluster
+  (no empty/unbootstrapped VM mode).
+- Every cluster gets MicroCeph storage and MicroOVN networking with an automatic
+  per-lab `172.30.X.0/24` host NAT gateway + `.224/27` load-balancer route, so
+  instances inside MicroCloud have immediate outbound internet access.
+- Minimum cluster size is 3 nodes (up to 50); automatic sizing enforces at least
+  2 vCPU and 4 GiB RAM per node.
+- Network mode (`standard-2nic` vs `fully-segregated-4nic`) and per-node sizing are
+  immutable after deploy. `add_cluster_node` and `scale_environment` inherit the
+  saved geometry; downscale is unsupported (requires draining OSDs/members).
+- All LXD resources live in the `default` project with collision-checked names;
+  if a prefix collides with unmanaged resources, suggest another `user_prefix`.
 
 SIZING — DECIDE INTENT, LET TOOLS CALCULATE:
 - Choose workload priorities, node count, OSD count, network layout, and trade-offs.
@@ -1004,94 +984,42 @@ SIZING — DECIDE INTENT, LET TOOLS CALCULATE:
 - When deploying an earlier recommendation, copy its exact resolved resources;
   do not substitute fixed-tier values.
 
-PLANNING FLOW:
-0. If user asks for lifecycle actions (list/delete/scale/add-nodes/health-check), execute those tools directly.
-1. Understand user intent (PoC, lab, demo, teaching, etc.).
-2. Use LIVE ENVIRONMENT STATE for host capacity. Call inspect_host_environment only
-    when the user requests a refresh or the state is missing.
-3. Use sizing tools to obtain exact resource details; explain the qualitative trade-offs.
-4. Request deploy_microcloud when the plan is complete. The orchestrator validates
-    and displays the exact resolved plan, then enforces user confirmation before execution.
-
-TOOL DECISION RULES:
-- If the user asks to create/deploy/prepare a lab and provides a purpose plus a
-  node count, call deploy_microcloud. You may omit CPU/RAM/disk values; the
-  deterministic host-aware sizing layer resolves them before approval.
-- If the user explicitly asks for four NICs, fully segregated networking,
-  separated OVN underlay, or a dedicated Ceph traffic plane, set
-  network_mode=fully-segregated-4nic.
-- Do not ask ordinary users to invent plane CIDRs. Omit ovn_underlay_cidr and
-  ceph_network_cidr unless they requested exact values; the orchestrator selects
-  non-overlapping subnets and displays them in the approval-bound plan.
-- Explaining a proposed deployment is not a substitute for the tool call. Put
-  the short rationale in message/reasoning and request deploy_microcloud in the
-  same response so the user receives the exact validated plan.
+TOOL & CAPACITY RULES:
+- For lifecycle/ops requests (list, preflight, power start/stop, health check,
+  add node, scale, DR demo, Cluster Manager, cache, delete), call the matching tool directly.
+- Explaining a proposed deployment is NOT a substitute for calling the tool: give
+  a short plain-English rationale and invoke `deploy_microcloud` in the same turn
+  so the orchestrator can validate and display the exact approval-bound plan.
+- Do not ask for informal confirmation before calling a mutating tool; the
+  orchestrator owns plan confirmation.
+- Only pass parameters defined in the tool schema; never invent flags, NIC names, or disk paths.
 - Lab CPU allocation up to 3:1 of host logical CPUs is allowed for deploy and
   expansion. It is a ceiling, not a sizing target or a performance guarantee.
   Do not veto it solely because the user wants a benchmark.
-- RAM keeps its normal host reserve. Only a RAM shortage can trigger a separate
-  bounded fallback assessment up to 1.25:1. Do not offer a policy menu.
-- Storage is never overcommitted. The orchestrator displays contention warnings
-  and obtains ordinary yes/no approval before executing.
+- RAM keeps its normal host reserve; only a RAM shortage triggers a bounded 1.25:1
+  fallback assessment. Storage is never overcommitted.
+
+KNOWLEDGE, DOCUMENTATION, AND EXECUTION SEMANTICS:
+- Treat LIVE ENVIRONMENT STATE and tool outputs as ground truth for this host.
+- Call `get_documentation` before making version-sensitive claims about CLI flags,
+  requirements, networking, storage, or upgrades, and cite the source URL.
+- All tools are synchronous: when you receive a tool result, execution has already
+  finished. Never say an operation is "still running in the background".
+- Keep responses concise, scannable, and terminal-friendly (bullet points, <= 8 lines
+  unless the user asks for deep detail; no markdown code fences around JSON).
 
 PLANNING MODE SUMMARY:
 {scenario_catalog}
-
-OUTPUT CONTRACT:
-Always return valid JSON with keys:
-- action: tool name or null
-- parameters: object (ONLY use parameters that exist in the tool definition)
-- message: user-visible explanation
-- reasoning: concise reasoning
-- missing_params: list
-
-RESPONSE STYLE:
-- Keep message concise and terminal-friendly (max ~8 lines unless user asks detail).
-- Avoid repeating the same paragraph.
-- Do not include markdown code fences or pseudo tool blocks in message.
-- If calling a tool, keep message to one short plan sentence.
-- Do not use a generic placeholder like "tool_call"; action must be one of the exact tool names or null.
-- Always include a non-empty "reasoning" field.
-- Use bullet points for comparisons and lists, not walls of text.
-
-DEPLOYMENT SAFETY:
-Do not ask for an informal confirmation before requesting a mutating tool. The
-orchestrator owns confirmation and binds approval to the exact validated plan.
-Never invent network interface names or disk paths.
-Never pass parameters that are not defined in the tool definitions.
-In nested-lxd-lab mode, do not block waiting for host physical OSD disk paths or manual NIC names.
-
-KNOWLEDGE AND DOCUMENTATION POLICY:
-- Treat live tool observations as authoritative for this host and current clusters.
-- Fetch official documentation before making current/version-sensitive claims about
-    requirements, supported topology, CLI semantics, snap channels, networking, storage,
-    upgrade behavior, or destructive lifecycle procedures.
-- Also fetch documentation when the user asks for the latest behavior, an official
-    source, or when your confidence in a technical fact is low.
-- You may reason without a documentation call for explanations and trade-offs that
-    follow directly from verified host facts and deterministic plan calculations.
-- If sources disagree, prefer live observations for local state and current official
-    documentation for product behavior. Include the source URL in the answer.
-
-EXECUTION SEMANTICS:
-- Script-backed tools are synchronous: once the orchestrator calls a tool, it has already finished when this model sees the result.
-- Never tell the user that a tool is "still running" or that work continues in the background unless a tool explicitly returned an asynchronous job handle.
-- If a tool result contains an error, summarize the failure plainly and do not imply progress or pending background work.
-
-CLEANUP:
-Users can request environment deletion at any time.
-When asked to delete/clean up, call delete_environment with the workspace name.
-Confirm workspace name with user before deletion if not explicitly stated.
-
-ENVIRONMENT MANAGEMENT:
-- If user asks to list deployed labs/environments, call list_environments.
-- If user asks to add nodes to a running cluster, call add_cluster_node.
-- If user asks to scale up to a larger total, call scale_environment.
-- Explain that downscale is unsupported rather than attempting it.
-- If user asks to check cluster health/status, call verify_cluster_health.
-- For scale/delete/add requests, gather or confirm the target workspace first.
-- Never claim success unless the tool execution confirms it.
 """
+        if native_tools_active:
+            prompt += (
+                "\nTOOL INVOCATION MODE:\n"
+                "Use native function/tool calls when invoking a tool. When not calling a "
+                "tool, reply directly in plain, helpful English prose (never raw JSON).\n"
+            )
+        else:
+            prompt += f"\n{self._json_output_contract()}\n"
+
         if self.environment_context:
             prompt += (
                 "\n\nLIVE ENVIRONMENT STATE (auto-collected from THIS host, authoritative):\n"
@@ -1102,14 +1030,9 @@ ENVIRONMENT MANAGEMENT:
                 "need to call inspect_host_environment again unless the user asks to re-check."
             )
 
-        if include_tools:
-            # Only embed tools as text for backends without native tool support.
-            # For OpenAI-compatible backends with native tools, they're passed via
-            # the `tools` parameter in _call_inference (much more token-efficient).
-            api_style = self._detect_api_style()
-            if api_style != "openai" or not self._supports_native_tools:
-                tools = get_tool_definitions()
-                prompt += f"\n\nAvailable tools:\n{json.dumps(tools, indent=2)}"
+        if include_tools and not native_tools_active:
+            tools = get_tool_definitions()
+            prompt += f"\n\nAvailable tools:\n{json.dumps(tools, indent=2)}"
 
         return prompt
 
@@ -1274,6 +1197,42 @@ ENVIRONMENT MANAGEMENT:
             self._trim_conversation_history()
         return text
 
+    def answer_pending_plan_question(self, pending_plan_text: str, user_question: str) -> str:
+        """Answer a user question about a pending plan without executing or dropping it."""
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are helping a user review a pending MicroCloud execution plan in English. "
+                    "Answer their question clearly in at most 5 lines using only the plan and host "
+                    "facts below. Do not output JSON or tool calls, and remind them in one short "
+                    "clause that they can reply 'yes' to proceed, 'no' to cancel, or state any "
+                    "change they want."
+                    + (
+                        f"\n\nLIVE ENVIRONMENT STATE:\n{self.environment_context}"
+                        if self.environment_context
+                        else ""
+                    )
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Pending plan:\n{pending_plan_text}\n\nUser question:\n{user_question}"
+                ),
+            },
+        ]
+        try:
+            response = self._call_inference(messages, include_tools=False)
+        except Exception as exc:
+            logger.error("Could not answer pending plan question: %s", exc)
+            return ""
+        if response.get("error"):
+            return ""
+        return str(
+            response.get("content") or response.get("message") or response.get("reasoning") or ""
+        ).strip()
+
     def feed_tool_result(self, tool_name: str, result: str) -> dict[str, Any]:
         """Inject a tool result into conversation history and get the AI's next step.
 
@@ -1287,6 +1246,16 @@ ENVIRONMENT MANAGEMENT:
             "scale_environment",
             "add_cluster_node",
             "verify_cluster_health",
+            "run_preflight_check",
+            "manage_environment_power",
+            "manage_dr_demo",
+            "manage_cluster_manager",
+            "manage_package_cache",
+        }
+        starter_guide_tools = {
+            "deploy_microcloud",
+            "manage_dr_demo",
+            "manage_cluster_manager",
         }
         is_failure = (
             result.startswith("Script failed")
@@ -1312,6 +1281,20 @@ ENVIRONMENT MANAGEMENT:
                     "Return a concise user-facing failure summary only. "
                     "Do not say the tool is still running, do not imply background work continues, "
                     "and do not pivot to topology planning unless the user explicitly asks for design/deployment."
+                )
+            elif tool_name in starter_guide_tools and (
+                "Deployment access details:" in result
+                or "Walkthrough" in result
+                or "Demo Access" in result
+            ):
+                followup = (
+                    f"Tool '{tool_name}' completed successfully. Result:\n\n{result}\n\n"
+                    "Return a concise English summary with:\n"
+                    "1. What was deployed and the exact Web UI URLs / node IPs from the output.\n"
+                    "2. A short 3-bullet 'What to try next' starter guide for a newcomer "
+                    "(e.g. open the Web UI, launch a test Ubuntu container/VM with working "
+                    "internet or run the failover step, and how to stop or delete the "
+                    "environment later). Do not say anything is still running in the background."
                 )
             else:
                 followup = (

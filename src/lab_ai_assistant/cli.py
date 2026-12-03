@@ -42,14 +42,16 @@ def check():
         ai = AIEngine(config)
 
         if ai.is_available():
-            console.print(f"[green]✓[/green] Inference engine available at {config.inference_host}")
-            console.print(f"  Model: {config.inference_model}")
+            info = ai.get_runtime_info()
+            console.print(f"[green]✓[/green] Inference engine available at {info['endpoint']}")
+            console.print(f"  Snap / Engine: {config.inference_engine} ({info.get('engine') or 'auto'})")
+            console.print(f"  Model: {info['model']}")
         else:
-            console.print(f"[red]✗[/red] Inference engine not available at {config.inference_host}")
+            console.print(f"[red]✗[/red] Inference engine not available at {ai.runtime_endpoint}")
             console.print("\nCheck that the snap service is running and INFERENCE_HOST is correct.")
             console.print("Try:")
             console.print(f"  snap services {config.inference_engine}")
-            console.print(f"  curl {config.inference_host}/health")
+            console.print(f"  {config.inference_engine} status")
             sys.exit(1)
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -57,9 +59,26 @@ def check():
 
 
 @app.command()
-def version():
+def version(
+    full: bool = typer.Option(
+        False,
+        "--full",
+        help="Also display bundled product tracks from versions.env.",
+    ),
+):
     """Show version information."""
     console.print(f"Canonical AI Lab Assistant v{__version__}")
+    if full:
+        from lab_ai_assistant.versions import load_versions
+
+        cfg = get_config()
+        tracks = load_versions(cfg.versions_file)
+        console.print(
+            f"  MicroCloud track : {tracks['MICROCLOUD_CHANNEL']} "
+            f"(LXD {tracks['LXD_CHANNEL']}, MicroCeph {tracks['MICROCEPH_CHANNEL']}, "
+            f"MicroOVN {tracks['MICROOVN_CHANNEL']})"
+        )
+        console.print(f"  Default AI snap  : {cfg.inference_engine}")
 
 
 @app.command()

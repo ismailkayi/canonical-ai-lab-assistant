@@ -39,11 +39,15 @@ DOC_SOURCES: dict[str, str] = {
     "lxd-install": "https://documentation.ubuntu.com/lxd/latest/installing/",
     "lxd-networks": "https://documentation.ubuntu.com/lxd/latest/explanation/networks/",
     "lxd-storage": "https://documentation.ubuntu.com/lxd/latest/explanation/storage/",
+    "lxd-cluster-links": "https://documentation.ubuntu.com/lxd/latest/howto/cluster_links/",
+    # MicroCloud Cluster Manager & DR
+    "cluster-manager": "https://canonical.com/microcloud/docs/latest/",
     # MicroCeph
     "microceph": "https://canonical-microceph.readthedocs.io/en/latest/",
     "microceph-install": "https://canonical-microceph.readthedocs.io/en/latest/how-to/install/",
     # Inference snaps
     "inference-snaps": "https://documentation.ubuntu.com/inference-snaps/",
+    "qwen3-5": "https://documentation.ubuntu.com/inference-snaps/reference/snaps/",
     "gemma4": "https://documentation.ubuntu.com/inference-snaps/reference/snaps/",
 }
 
@@ -79,6 +83,8 @@ DOC_FALLBACK_SOURCES: dict[str, list[str]] = {
 _KEYWORD_MAP: list[tuple[list[str], str]] = [
     (["install", "initialise", "initialize", "setup", "set up"], "microcloud-install"),
     (["init", "bootstrap", "microcloud init"], "microcloud-init"),
+    (["disaster recovery", "dr", "replica", "replicator", "cluster link", "failover"], "lxd-cluster-links"),
+    (["cluster manager", "central ui", "keycloak", "oidc"], "cluster-manager"),
     (["network", "ovn", "uplink", "vlan"], "microcloud-networking"),
     (["storage", "disk", "lvm", "ceph", "osd", "pool"], "microcloud-storage"),
     (["preseed", "unattended", "automated", "auto"], "microcloud-preseed"),
@@ -86,7 +92,7 @@ _KEYWORD_MAP: list[tuple[list[str], str]] = [
     (["faq", "question", "common"], "microcloud-faq"),
     (["lxd", "container", "vm", "instance"], "lxd"),
     (["microceph", "distributed storage", "ceph"], "microceph"),
-    (["inference", "snap", "gemma4", "llm", "model"], "gemma4"),
+    (["inference", "snap", "qwen", "qwen3-5", "gemma4", "llm", "model"], "qwen3-5"),
     (["microcloud", "mc", "cluster"], "microcloud"),
 ]
 

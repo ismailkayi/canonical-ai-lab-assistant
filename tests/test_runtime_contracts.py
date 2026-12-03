@@ -241,3 +241,103 @@ def test_shell_deploy_cannot_switch_away_from_approved_pool(tmp_path, pool_exist
     else:
         assert result.returncode == 1
         assert "refusing to select another pool" in result.stderr
+
+
+def test_versions_env_and_microcloud_3_lts_contracts(monkeypatch) -> None:
+    from lab_ai_assistant.versions import load_versions
+
+    versions = load_versions(REPO_ROOT / "versions.env")
+    assert versions["MICROCLOUD_CHANNEL"] == "3/stable"
+    assert versions["LXD_CHANNEL"] == "6/stable"
+    assert versions["MICROCEPH_CHANNEL"] == "tentacle/stable"
+    assert versions["MICROOVN_CHANNEL"] == "26.03/stable"
+
+    monkeypatch.setenv("MICROCLOUD_CHANNEL", "3/candidate")
+    overridden = load_versions(REPO_ROOT / "versions.env")
+    assert overridden["MICROCLOUD_CHANNEL"] == "3/candidate"
+
+    terraform = (REPO_ROOT / "terraform" / "main.tf").read_text()
+    playbook = (REPO_ROOT / "playbooks" / "microcloud.yml").read_text()
+    assert "~> 2.6.1" in terraform
+    assert "microcloud_uplink_cidr" in terraform
+    assert "ipv4.nat" in terraform
+    assert "--cohort=+" in playbook
+    assert "ipv4.routes={{ ovn_subnet_base }}.224/27" in playbook
+    assert "missing_microcloud_members" in playbook
+
+
+def test_preflight_script_runs_offline_and_reports_summary(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("tofu", "ansible-playbook", "curl"):
+        stub = bin_dir / tool
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    lxc = bin_dir / "lxc"
+    lxc.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  info) exit 0;;\n"
+        "  profile)\n"
+        '    if [ "$5" = "network" ]; then printf "lxdbr0\\n"; else printf "default\\n"; fi;;\n'
+        "  network) printf 'true\\n';;\n"
+        '  query) printf \'{"space":{"total":322122547200,"used":10737418240}}\';;\n'
+        "  *) exit 0;;\n"
+        "esac\n"
+    )
+    lxc.chmod(0o755)
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.write_text("")
+    nested = tmp_path / "nested"
+    nested.write_text("Y\n")
+    ip_fwd = tmp_path / "ip_forward"
+    ip_fwd.write_text("1\n")
+
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "preflight.sh"), "--skip-network=true"],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PREFLIGHT_EUID": "1000",
+            "PREFLIGHT_KVM_DEV": str(kvm_dev),
+            "PREFLIGHT_NESTED_INTEL": str(nested),
+            "PREFLIGHT_IP_FORWARD_FILE": str(ip_fwd),
+            "PREFLIGHT_DOCKER_IFACE_DIR": str(tmp_path / "no-docker"),
+            "PREFLIGHT_UFW_CONF": str(tmp_path / "no-ufw"),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "[PASS] KVM device" in result.stdout
+    assert "[PASS] Nested virtualization" in result.stdout
+    assert "Failed                   0" in result.stdout
+
+
+def test_release_version_script_checks_consistency_and_tag_match() -> None:
+    from lab_ai_assistant import __version__
+
+    ok = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "release_version.sh"), "--check", f"--tag=v{__version__}"],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert f"Version {__version__} is valid" in ok.stdout
+
+    mismatch = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "release_version.sh"), "--check", "--tag=v99.99.99"],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    assert mismatch.returncode == 1
+    assert "does not match VERSION" in mismatch.stderr
+
+

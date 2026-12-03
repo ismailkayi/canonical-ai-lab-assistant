@@ -37,8 +37,10 @@ env/
 *~
 .DS_Store
 
-# Testing
+# Testing & Type-checking
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 .tox/

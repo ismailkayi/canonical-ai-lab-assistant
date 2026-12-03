@@ -54,21 +54,23 @@ class ChatUI:
         self._active_spinner: Optional[Spinner] = None
         self._active_label = ""
 
-    def print_welcome(self):
-        """Display a clean welcome banner."""
+    def print_welcome(self, model_info: str = "", host_summary: str = ""):
+        """Display a clean onboarding welcome banner with live host context and starter prompts."""
         banner = Table.grid(padding=(0, 1))
         banner.add_column(justify="center")
 
         banner.add_row("")
         banner.add_row(Text("Canonical AI Lab Assistant", style="bold bright_white"))
-        banner.add_row(Text("MicroCloud Topology Planner & Deployer", style="dim"))
+        banner.add_row(Text("Turnkey MicroCloud 3 LTS Test & Demo Assistant", style="dim"))
         banner.add_row("")
-        banner.add_row(
-            Text(
-                f"{AI_ICON}  AI engine connected — ready to assist",
-                style="bright_green",
-            )
-        )
+        status_label = f"{AI_ICON}  AI engine connected"
+        if model_info:
+            status_label += f" ({model_info})"
+        else:
+            status_label += " — ready to assist"
+        banner.add_row(Text(status_label, style="bright_green"))
+        if host_summary:
+            banner.add_row(Text(host_summary, style="dim"))
         banner.add_row("")
 
         panel = Panel(
@@ -77,12 +79,17 @@ class ChatUI:
             padding=(1, 2),
         )
         self.console.print(panel)
-        self.console.print(
-            Text(
-                "  Type your request naturally • 'help' for commands • 'quit' to exit\n",
-                style="dim",
-            )
+        starters = Text()
+        starters.append("  Try asking in plain English (no MicroCloud knowledge needed):\n", style="bold")
+        starters.append('  • "I want to try MicroCloud for the first time."\n', style="dim")
+        starters.append('  • "Set up a 4-node demo to show Ceph self-healing on node failure."\n', style="dim")
+        starters.append('  • "Deploy a 2-site disaster recovery failover demo."\n', style="dim")
+        starters.append('  • "Run a preflight check on this host."\n', style="dim")
+        starters.append(
+            "  Shortcuts: 'sizing' • 'sizing tiers' • 'help' • 'quit'\n",
+            style="dim",
         )
+        self.console.print(starters)
 
     def get_user_input(self) -> str:
         """Display a styled user prompt and get input."""
@@ -227,6 +234,8 @@ class ChatUI:
         content.append(prompt, style="confirm.prompt")
         content.append("\n")
         content.append("(reply 'yes' to confirm)", style="dim")
+        content.append("\n")
+        content.append("(or reply 'no' to cancel, ask a question, or state changes to revise)", style="dim")
 
         self.console.print(
             Panel(
@@ -273,13 +282,27 @@ class ChatUI:
         self.console.print()
 
         tips = Text()
-        tips.append("  💡 Tips\n", style="bold")
+        tips.append("  💡 Example Prompts\n", style="bold")
         tips.append(
-            '  • Ask naturally: "I need a staging cluster for 20 devs"\n',
+            '  • Beginner demo : "I am new to MicroCloud — set up a quick demo cluster."\n',
             style="dim",
         )
-        tips.append("  • AI will inspect host, propose topology, explain trade-offs\n", style="dim")
-        tips.append("  • Deployment only happens after your explicit confirmation\n", style="dim")
+        tips.append(
+            '  • Use-case demo : "Create a cluster for a low-latency database + Ceph storage demo."\n',
+            style="dim",
+        )
+        tips.append(
+            '  • Showcase DR   : "Deploy a 2-site disaster recovery demo with Cluster Manager."\n',
+            style="dim",
+        )
+        tips.append(
+            '  • Save resources: "Stop demo_microcloud to free RAM" / "Run a preflight check."\n',
+            style="dim",
+        )
+        tips.append(
+            "  • While a plan awaits confirmation, you can ask questions or request changes before typing 'yes'.\n",
+            style="dim",
+        )
         self.console.print(tips)
 
     def print_operation_progress(self, label: str, message: str):

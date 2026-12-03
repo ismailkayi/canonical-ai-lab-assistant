@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, staging]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  validate:
+    name: Lint, Typecheck, OpenTofu & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_wrapper: false
+
+      - name: Install system linters & Python dependencies
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q shellcheck
+          fi
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Check semantic version & tag consistency
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            bash scripts/release_version.sh --check "--tag=${GITHUB_REF}"
+          else
+            bash scripts/release_version.sh --check
+          fi
+
+      - name: Bash syntax & ShellCheck
+        run: |
+          bash -n dev.sh scripts/*.sh
+          shellcheck -x -S warning dev.sh scripts/*.sh
+
+      - name: Validate YAML files (Ansible playbooks & workflows)
+        run: |
+          python - <<'PY'
+          import glob
+          import yaml
+
+          for path in sorted(glob.glob("playbooks/*.yml") + glob.glob(".github/workflows/*.yml")):
+              with open(path, encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+              print(f"YAML OK: {path}")
+          PY
+
+      - name: Ruff lint & mypy typecheck
+        run: |
+          ruff check src tests
+          mypy src
+
+      - name: OpenTofu format & validate
+        run: |
+          tofu fmt -check terraform/main.tf
+          cd terraform
+          tofu init -backend=false -input=false
+          tofu validate
+
+      - name: Run pytest suite
+        run: pytest -q

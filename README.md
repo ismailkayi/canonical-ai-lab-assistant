@@ -4,18 +4,18 @@ Build a working MicroCloud lab on one Ubuntu machine by describing what you
 need in plain English.
 
 ```text
-You:        Create a three-node MicroCloud training lab called demo.
+You:        Create a three-node MicroCloud demo environment called demo.
 Assistant:  Shows an exact plan: VMs, CPU, memory, disks, and networks.
 You:        yes
-Assistant:  Creates the VMs, installs MicroCloud, and checks that it is healthy.
+Assistant:  Creates the VMs, installs MicroCloud 3 LTS, and checks that it is healthy.
 ```
 
 You do not need to know how to install MicroCloud, LXD, Ceph, or OVN. The
 assistant prepares everything and always asks before it changes anything.
 
 > [!IMPORTANT]
-> This tool is for labs, training, demos, and proofs of concept. It is not a
-> production deployment tool.
+> This tool creates turnkey **test, demo, and proof-of-concept** MicroCloud
+> environments. It is not a production deployment tool.
 
 ## Contents
 
@@ -200,10 +200,16 @@ name `demo_microcloud`.
 
 | To do this | Type |
 |---|---|
-| See your labs | `List my MicroCloud environments.` |
+| Check host & network readiness | `Run a preflight check on this host.` |
+| Pre-warm base images & snaps | `Warm the download cache for faster deployments.` |
+| See your labs & Web UI URLs | `List my MicroCloud environments.` |
 | Check health | `Check the health of demo_microcloud.` |
+| Stop or start an environment | `Stop demo_microcloud to free RAM.` / `Start demo_microcloud.` |
 | Add a member | `Add one node to demo_microcloud.` |
 | Grow to a size | `Scale demo_microcloud to five nodes.` |
+| Deploy a 2-Site DR demo | `Deploy a 2-site MicroCloud DR demo.` |
+| Reset DR demo after failover | `Reset the DR demo.` |
+| Deploy Cluster Manager & enroll | `Deploy Cluster Manager.` / `Enroll demo_microcloud in Cluster Manager.` |
 | Delete a lab | `Delete demo_microcloud.` |
 | Get a size suggestion | `Recommend a three-node lab for this machine.` |
 | Ask a question | `Explain how MicroCeph stores data in my lab.` |
@@ -265,26 +271,27 @@ Terms used in this guide:
 
 ## Choosing the AI model
 
-The assistant uses a local AI model from the `gemma4` inference snap. The
-model runs on the host only.
+The assistant runs a local AI model on the host via Canonical's Inference
+Snaps (`qwen3-5` by default, with automatic discovery for `qwen3`, `gemma4`,
+and other Canonical inference snaps).
 
-| Model | Download | Use for |
-|---|---:|---|
-| `e2b` | ~2.9 GB | Small or CPU-only machines, slow connections |
-| `e4b` | ~5.0 GB | Default; recommended for most machines |
-| `26b` | ~15.8 GB | Not needed for normal lab work |
+| Snap (`INFERENCE_ENGINE`) | Model (`--model`) | Download | Best for |
+|---|---|---:|---|
+| `qwen3-5` *(default)* | `qwen3.5-9b` | ~5.7 GB | 8 GB+ GPU workstations & 32 GB+ hosts (best tool-calling accuracy) |
+| `qwen3-5` | `qwen3.5-4b` | ~2.9 GB | CPU-only hosts, smaller VMs, or slower connections |
+| `qwen3` | `qwen3-8b` | ~4.8 GB | Fast text-only alternative |
+| `gemma4` | `gemma4-e2b` / `gemma4-e4b` | ~2.9–5.0 GB | Alternative multimodal snap |
 
-To install the smaller `e2b` model, replace **Step 2** of the installation
-with:
+To install a specific snap or model variant, replace **Step 2** of the
+installation (or switch at any time) with:
 
 ```bash
 ./dev.sh
 bash scripts/prep_host.sh
-bash scripts/install_inference_snap.sh --model e2b
+bash scripts/install_inference_snap.sh --engine qwen3-5 --model qwen3.5-9b
 ```
 
-Then continue with Step 3. To switch an existing installation to `e2b`, run
-the last command on its own.
+For a smaller CPU-friendly download, use `--model qwen3.5-4b`.
 
 ## Lab size and host capacity
 
@@ -313,7 +320,7 @@ space.
 | Resource | Supported value |
 |---|---|
 | Members | 3–50 |
-| vCPU per member | 1 or more |
+| vCPU per member | 1 or more (automatic sizing uses at least 2 vCPU) |
 | Memory per member | 1024 MiB or more (automatic sizing uses at least 4 GiB) |
 | Root disk | 20 GiB or more |
 | Ceph disk | 10 GiB or more |
@@ -363,11 +370,14 @@ Additional details:
 ## Network layouts
 
 **Standard (default):** each member has two network interfaces — one for
-management, cluster, and storage traffic, and one IP-free uplink for MicroOVN.
-This suits most labs.
+management, cluster, and storage traffic, and one IP-free guest uplink for
+MicroOVN. On the host side, each environment automatically receives a dedicated,
+collision-free `172.30.X.0/24` NAT uplink bridge plus `.224/27` forward and
+load-balancer routes, so containers and VMs inside MicroCloud have immediate
+outbound internet access out of the box.
 
 **Fully segregated (optional):** each member has four interfaces, so you can
-teach or demonstrate separated traffic:
+demonstrate separated traffic planes:
 
 | Interface | Address | Traffic |
 |---|---|---|
@@ -446,9 +456,9 @@ No configuration is needed for normal use. To change a setting, add it to a
 
 | Variable | Default | Description |
 |---|---|---|
-| `INFERENCE_HOST` | `http://127.0.0.1:8336` | AI service address (found automatically for the local snap) |
-| `INFERENCE_MODEL` | `gemma4` | Model name (resolved automatically) |
-| `INFERENCE_ENGINE` | `gemma4` | Inference snap name |
+| `INFERENCE_HOST` | `http://127.0.0.1:8352` | AI service address (discovered automatically from the active local snap) |
+| `INFERENCE_MODEL` | `auto` | Model name (resolved automatically from the snap) |
+| `INFERENCE_ENGINE` | `qwen3-5` | Inference snap name (`qwen3-5`, `qwen3`, `gemma4`, etc.) |
 | `INFERENCE_AUTO_DISCOVERY` | `true` | Find the address and model from the snap |
 | `INFERENCE_TIMEOUT_SEC` | `120` | Maximum time for one AI request |
 | `INFERENCE_MAX_OUTPUT_TOKENS` | `512` | Maximum answer length |
@@ -483,7 +493,7 @@ Available after `source .venv/bin/activate`:
 | `lab-ai bootstrap` | First-time setup of the machine |
 | `lab-ai check` | Check the AI service (non-zero exit status on failure) |
 | `lab-ai setup` | Show the configured scripts and AI engine |
-| `lab-ai version` | Show the version |
+| `lab-ai version` | Show the assistant version (`--full` includes product tracks) |
 | `lab-ai --debug check` | Check with debug logging |
 
 ### In the chat

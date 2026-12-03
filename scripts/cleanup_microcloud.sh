@@ -106,6 +106,7 @@ fi
 LXD_NETWORK="lxdbr0"
 LXD_STORAGE="default"
 RESOURCE_NAMESPACE=""
+UPLINK_CIDR=""
 
 # -----------------------------------------------------------------------
 # Run terraform destroy
@@ -147,6 +148,7 @@ if [[ -n "${DEPLOYMENT_SPEC_JSON}" && "${DEPLOYMENT_SPEC_JSON}" != "null" ]]; th
     SPEC_LXD_NETWORK=$(spec_value_optional lxd_network_name)
     SPEC_LXD_STORAGE=$(spec_value_optional lxd_storage_pool)
     RESOURCE_NAMESPACE=$(spec_value_optional resource_namespace)
+    UPLINK_CIDR=$(spec_value_optional uplink_cidr)
 
     [[ -n "${SPEC_SSH_PUBLIC_KEY}" ]] && SSH_PUBLIC_KEY="${SPEC_SSH_PUBLIC_KEY}"
     [[ -n "${SPEC_LXD_NETWORK}" ]] && LXD_NETWORK="${SPEC_LXD_NETWORK}"
@@ -167,6 +169,7 @@ trap 'rm -f "${PLAN_FILE}"' EXIT
 tofu plan -destroy -input=false -out="${PLAN_FILE}" \
     -var="ssh_public_key=${SSH_PUBLIC_KEY}" \
     -var="resource_namespace=${RESOURCE_NAMESPACE}" \
+    -var="microcloud_uplink_cidr=${UPLINK_CIDR}" \
     -var="lxd_network_name=${LXD_NETWORK}" \
     -var="lxd_storage_pool=${LXD_STORAGE}"
 tofu apply -auto-approve "${PLAN_FILE}"

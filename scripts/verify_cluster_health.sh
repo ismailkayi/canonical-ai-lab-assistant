@@ -223,6 +223,17 @@ if [[ "${NETWORK_MODE}" == "fully-segregated-4nic" ]]; then
         fi
     done
 
+    OVN_ENCAP=$(lxc exec "${INITIATOR_NODE}" -- microovn.ovn-sbctl --columns=ip list Encap 2>/dev/null || true)
+    if [[ -n "${OVN_ENCAP}" ]]; then
+        for i in $(seq 1 "${NODE_COUNT}"); do
+            expected_ovn_ip=$(cidr_host_address "${OVN_UNDERLAY_CIDR}" $((i + 9)))
+            if ! grep -Fq "${expected_ovn_ip}" <<< "${OVN_ENCAP}"; then
+                log_warn "OVN Encap table is missing underlay IP ${expected_ovn_ip}"
+                OVERALL_OK=false
+            fi
+        done
+    fi
+
     for option in cluster_network public_network; do
         CEPH_CONFIG=$(run_on_node "${INITIATOR_NODE}" \
             "microceph cluster config get ${option} 2>&1")

@@ -38,6 +38,7 @@ WORKLOAD_DESCRIPTION=""
 DATASET_SIZE_GIB=""
 STORAGE_POOL=""
 NETWORK_MODE="standard-2nic"
+UPLINK_CIDR=""
 OVN_UNDERLAY_CIDR=""
 CEPH_NETWORK_CIDR=""
 RESOURCE_NAMESPACE=""
@@ -66,6 +67,7 @@ for arg in "$@"; do
         --dataset-size-gib=*) DATASET_SIZE_GIB="${arg#*=}" ;;
         --storage-pool=*)    STORAGE_POOL="${arg#*=}" ;;
         --network-mode=*)    NETWORK_MODE="${arg#*=}" ;;
+        --uplink-cidr=*)     UPLINK_CIDR="${arg#*=}" ;;
         --ovn-underlay-cidr=*) OVN_UNDERLAY_CIDR="${arg#*=}" ;;
         --ceph-network-cidr=*) CEPH_NETWORK_CIDR="${arg#*=}" ;;
         --resource-namespace=*) RESOURCE_NAMESPACE="${arg#*=}" ;;
@@ -125,6 +127,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TERRAFORM_DIR="${REPO_ROOT}/terraform"
 PLAYBOOKS_DIR="${REPO_ROOT}/playbooks"
+# shellcheck source=versions_lib.sh
+source "${SCRIPT_DIR}/versions_lib.sh"
+load_lab_versions "${REPO_ROOT}/versions.env"
+# shellcheck source=pkg_cache.sh
+source "${SCRIPT_DIR}/pkg_cache.sh"
 
 [[ ! -d "${TERRAFORM_DIR}" ]] && { log_error "terraform/ not found"; exit 1; }
 
@@ -287,14 +294,68 @@ auto_size_nodes() {
 # -----------------------------------------------------------------------
 # Post-deploy summary
 # -----------------------------------------------------------------------
+resolve_uplink_cidr() {
+    if [[ -n "${UPLINK_CIDR}" ]]; then
+        return 0
+    fi
+    local existing_subnets=""
+    existing_subnets=$(
+        {
+            ip -o -4 route show table all 2>/dev/null \
+                | awk '$1 != "default" {for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\./ && $i ~ /\//) {print $i; break}}'
+            while IFS= read -r network; do
+                [[ -z "${network}" ]] && continue
+                lxc network get "${network}" ipv4.address 2>/dev/null || true
+                lxc network get "${network}" user.canonical-ai-lab-assistant.cidr 2>/dev/null || true
+                lxc network get "${network}" user.lab-automation.cidr 2>/dev/null || true
+            done < <(lxc network list --format csv 2>/dev/null | awk -F',' 'NF {print $1}')
+        } | sort -u
+    )
+    UPLINK_CIDR=$(python3 - "${WORKSPACE_NAME}" "${OVN_UNDERLAY_CIDR}" "${CEPH_NETWORK_CIDR}" "${existing_subnets}" <<'PY'
+import hashlib, ipaddress, sys
+
+ws, ovn_s, ceph_s, raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+used = []
+for token in [ovn_s, ceph_s, *raw.splitlines()]:
+    token = token.strip()
+    if not token:
+        continue
+    try:
+        net = ipaddress.ip_network(token, strict=False)
+        if net.version == 4 and net.prefixlen != 0:
+            used.append(net)
+    except ValueError:
+        continue
+
+start = int(hashlib.sha256(ws.encode("utf-8")).hexdigest()[:2], 16)
+for offset in range(256):
+    slot = (start + offset) % 256
+    cand = ipaddress.ip_network(f"172.30.{slot}.0/24")
+    if not any(cand.overlaps(existing) for existing in used):
+        print(str(cand))
+        sys.exit(0)
+sys.exit(1)
+PY
+    ) || {
+        log_error "No free /24 left in the 172.30.0.0/16 OVN uplink pool"
+        exit 1
+    }
+}
+
 print_microcloud_summary() {
     local env_name="$1"
     local lxd_prefix="${env_name//_/-}"
+    local uplink_base=""
 
     print_section "MicroCloud Deployment Summary"
     print_kv "Environment" "${env_name}"
-    print_kv "Scenario" "${SCENARIO}"
+    print_kv "MicroCloud channel" "${MICROCLOUD_CHANNEL}"
     print_kv "Nodes" "${NODES}"
+    if [[ -n "${UPLINK_CIDR}" ]]; then
+        uplink_base="${UPLINK_CIDR%.0/24}"
+        print_kv "OVN external gateway" "${uplink_base}.1/24 (NAT enabled)"
+        print_kv "OVN load-balancer range" "${uplink_base}.224/27"
+    fi
     echo ""
     printf '  %-28s %-16s %s\n' "Node" "IP" "LXD UI"
     printf '  %-28s %-16s %s\n' "----------------------------" "----------------" "------------------------------"
@@ -327,6 +388,7 @@ fi
 print_section "MicroCloud Deployment — scenario: ${SCENARIO}"
 
 detect_lxd_defaults
+resolve_uplink_cidr
 validate_plane_subnet_availability
 
 if [[ -z "${NODE_CPU}" || -z "${NODE_MEMORY_MB}" \
@@ -338,6 +400,7 @@ fi
 NODE_MEMORY_GB=$(( (NODE_MEMORY_MB + 1023) / 1024 ))
 
 print_kv "Scenario" "${SCENARIO}"
+print_kv "MicroCloud" "${MICROCLOUD_CHANNEL} (LXD ${LXD_CHANNEL}, MicroCeph ${MICROCEPH_CHANNEL}, MicroOVN ${MICROOVN_CHANNEL})"
 print_kv "Nodes" "${NODES}"
 print_kv "vCPU / node" "${NODE_CPU}"
 print_kv "RAM / node" "${NODE_MEMORY_GB} GB"
@@ -346,6 +409,7 @@ print_kv "Ceph disk / node" "${CEPH_DISK_GIB} GiB"
 print_kv "Ceph OSDs / node" "${CEPH_DISKS_PER_NODE}"
 print_kv "Local disk / node" "$([ "${LOCAL_DISK_GIB}" -gt 0 ] && echo "${LOCAL_DISK_GIB} GiB (ZFS)" || echo "disabled")"
 print_kv "Network mode" "${NETWORK_MODE}"
+print_kv "OVN uplink subnet" "${UPLINK_CIDR} (NAT gateway + LB routes)"
 if [[ "${NETWORK_MODE}" == "fully-segregated-4nic" ]]; then
     print_kv "OVN underlay" "${OVN_UNDERLAY_CIDR}"
     print_kv "Ceph public/internal" "${CEPH_NETWORK_CIDR}"
@@ -475,11 +539,15 @@ fi
 tofu workspace new "${WORKSPACE_NAME}" >/dev/null 2>&1
 tofu workspace select "${WORKSPACE_NAME}" >/dev/null 2>&1
 
+log_info "Checking local base image cache..."
+pkg_cache_auto_prepare "${TF_VAR_lxd_network_name}" "${TF_VAR_lxd_storage_pool}"
+
 log_info "Running tofu apply ..."
 APPLY_ARGS=(
     -auto-approve
     -parallelism=1
     -var="user_prefix=${USER_PREFIX}"
+    -var="ubuntu_image=${UBUNTU_IMAGE}"
     -var="resource_namespace=${RESOURCE_NAMESPACE}"
     -var="microcloud_node_count=${NODES}"
     -var="microcloud_node_cpu=${NODE_CPU}"
@@ -489,6 +557,7 @@ APPLY_ARGS=(
     -var="ceph_disks_per_node=${CEPH_DISKS_PER_NODE}"
     -var="local_disk_size_gib=${LOCAL_DISK_GIB}"
     -var="microcloud_network_mode=${NETWORK_MODE}"
+    -var="microcloud_uplink_cidr=${UPLINK_CIDR}"
     -var="microcloud_ovn_underlay_cidr=${OVN_UNDERLAY_CIDR}"
     -var="microcloud_ceph_network_cidr=${CEPH_NETWORK_CIDR}"
 )
@@ -508,6 +577,7 @@ reconcile_network_state() {
     local name=""
     local role=""
     local expected_cidr=""
+    local expected_ipv4="none"
     local owner=""
     local actual_role=""
     local actual_cidr=""
@@ -515,6 +585,7 @@ reconcile_network_state() {
     local -a import_vars=(
         -input=false
         -var="user_prefix=${USER_PREFIX}"
+        -var="ubuntu_image=${UBUNTU_IMAGE}"
         -var="resource_namespace=${RESOURCE_NAMESPACE}"
         -var="microcloud_node_count=${NODES}"
         -var="microcloud_node_cpu=${NODE_CPU}"
@@ -524,11 +595,12 @@ reconcile_network_state() {
         -var="ceph_disks_per_node=${CEPH_DISKS_PER_NODE}"
         -var="local_disk_size_gib=${LOCAL_DISK_GIB}"
         -var="microcloud_network_mode=${NETWORK_MODE}"
+        -var="microcloud_uplink_cidr=${UPLINK_CIDR}"
         -var="microcloud_ovn_underlay_cidr=${OVN_UNDERLAY_CIDR}"
         -var="microcloud_ceph_network_cidr=${CEPH_NETWORK_CIDR}"
     )
     local -a network_specs=(
-        "lxd_network.ovn_uplink|ca-${RESOURCE_NAMESPACE}-up|ovn-uplink|"
+        "lxd_network.ovn_uplink|ca-${RESOURCE_NAMESPACE}-up|ovn-uplink|${UPLINK_CIDR}"
     )
     if [[ "${NETWORK_MODE}" == "fully-segregated-4nic" ]]; then
         network_specs+=(
@@ -542,6 +614,11 @@ reconcile_network_state() {
         IFS='|' read -r address name role expected_cidr <<< "${spec}"
         grep -Fxq "${address}" <<< "${state_list}" && continue
         lxc --project default network show "${name}" >/dev/null 2>&1 || continue
+
+        expected_ipv4="none"
+        if [[ "${role}" == "ovn-uplink" && -n "${expected_cidr}" ]]; then
+            expected_ipv4="${expected_cidr%.0/*}.1/${expected_cidr#*/}"
+        fi
 
         owner=$(lxc --project default network get "${name}" \
             user.canonical-ai-lab-assistant.owner 2>/dev/null || true)
@@ -563,9 +640,9 @@ reconcile_network_state() {
             log_error "Refusing state reconciliation for '${name}': CIDR mismatch"
             return 1
         fi
-        if [[ "$(lxc --project default network get "${name}" ipv4.address)" != "none" \
+        if [[ "$(lxc --project default network get "${name}" ipv4.address)" != "${expected_ipv4}" \
                 || "$(lxc --project default network get "${name}" ipv6.address)" != "none" ]]; then
-            log_error "Refusing state reconciliation for '${name}': expected an IP-free bridge"
+            log_error "Refusing state reconciliation for '${name}': expected bridge ipv4=${expected_ipv4}"
             return 1
         fi
 
@@ -597,6 +674,8 @@ fi
 
 log_success "LXD VMs provisioned"
 
+pkg_cache_stage_to_vms "${EXPECTED_INSTANCES[@]}"
+
 # --- Ansible bootstrap ---
 INVENTORY_FILE="${REPO_ROOT}/inventory_${WORKSPACE_NAME}.yaml"
 
@@ -608,6 +687,10 @@ fi
 log_info "Running Ansible playbook (microcloud.yml) ..."
 ansible-playbook \
     -i "${INVENTORY_FILE}" \
+    -e "lxd_channel=${LXD_CHANNEL}" \
+    -e "microceph_channel=${MICROCEPH_CHANNEL}" \
+    -e "microovn_channel=${MICROOVN_CHANNEL}" \
+    -e "microcloud_channel=${MICROCLOUD_CHANNEL}" \
     "${PLAYBOOKS_DIR}/microcloud.yml"
 
 log_success "MicroCloud cluster bootstrapped"

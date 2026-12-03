@@ -1,7 +1,8 @@
 """Canonical AI Lab Assistant - MicroCloud-first AI-powered infrastructure automation."""
 
-__version__ = "0.1.0"
-__author__ = "Ismail Kayi"
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+from pathlib import Path
 
 from lab_ai_assistant.ai_engine import AIEngine
 from lab_ai_assistant.doc_fetcher import DocFetcher
@@ -14,6 +15,22 @@ from lab_ai_assistant.planning import (
 )
 from lab_ai_assistant.scenarios import SCENARIOS, MCScenario, get_scenario
 from lab_ai_assistant.sizing import SizingAdvisor, SizingRecommendation
+
+
+def _resolve_version() -> str:
+    version_file = Path(__file__).resolve().parents[2] / "VERSION"
+    if version_file.is_file():
+        raw = version_file.read_text(encoding="utf-8").strip()
+        if raw:
+            return raw
+    try:
+        return _pkg_version("canonical-ai-lab-assistant")
+    except PackageNotFoundError:
+        return "1.0.0"
+
+
+__version__ = _resolve_version()
+__author__ = "Ismail Kayi"
 
 __all__ = [
     "LabOrchestrator",

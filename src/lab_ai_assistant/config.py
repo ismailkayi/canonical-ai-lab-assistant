@@ -6,6 +6,46 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+INFERENCE_SNAP_PORTS: dict[str, int] = {
+    "deepseek-r1": 8324,
+    "qwen-vl": 8326,
+    "gemma3": 8328,
+    "nemotron-3-nano": 8330,
+    "nemotron-3-super": 8332,
+    "nemotron-3-nano-omni": 8334,
+    "gemma4": 8336,
+    "qwen3": 8338,
+    "qwen3-coder": 8340,
+    "qwen3-6": 8342,
+    "smollm2": 8344,
+    "nemotron-3-5-lightning": 8346,
+    "qwen3-5": 8352,
+    "glm-4-7-flash": 8354,
+    "qwen3-8": 8356,
+    "phi4": 8360,
+    "mimo-v2-6": 8362,
+    "nemotron-3-5-super-vl": 8368,
+    "nemotron-3-5-bolt": 8370,
+}
+
+SUPPORTED_INFERENCE_SNAPS: tuple[str, ...] = (
+    "qwen3-5",
+    "qwen3",
+    "gemma4",
+    "gemma3",
+    "qwen3-6",
+    "qwen3-8",
+    "qwen3-coder",
+    "glm-4-7-flash",
+    "phi4",
+    "mimo-v2-6",
+)
+
+
+def default_inference_host_for_engine(engine: str) -> str:
+    port = INFERENCE_SNAP_PORTS.get((engine or "").strip().lower(), 8352)
+    return f"http://127.0.0.1:{port}"
+
 
 @dataclass
 class Config:
@@ -21,17 +61,28 @@ class Config:
     scale_microcloud_script: Path = scripts_dir / "scale_microcloud.sh"
     verify_cluster_health_script: Path = scripts_dir / "verify_cluster_health.sh"
     add_cluster_node_script: Path = scripts_dir / "add_cluster_node.sh"
+    preflight_script: Path = scripts_dir / "preflight.sh"
+    power_management_script: Path = scripts_dir / "power_management.sh"
+    pkg_cache_script: Path = scripts_dir / "pkg_cache.sh"
+    dr_demo_script: Path = scripts_dir / "dr_demo.sh"
+    cluster_manager_script: Path = scripts_dir / "cluster_manager.sh"
+    versions_file: Path = repo_root / "versions.env"
 
-    inference_engine: str = field(default_factory=lambda: os.getenv("INFERENCE_ENGINE", "gemma4"))
+    inference_engine: str = field(default_factory=lambda: os.getenv("INFERENCE_ENGINE", "qwen3-5"))
+    inference_engine_explicit: bool = field(default_factory=lambda: "INFERENCE_ENGINE" in os.environ)
     inference_auto_discovery: bool = field(
         default_factory=lambda: (
             os.getenv("INFERENCE_AUTO_DISCOVERY", "true").lower() not in {"0", "false", "no", "off"}
         )
     )
     inference_host: str = field(
-        default_factory=lambda: os.getenv("INFERENCE_HOST", "http://127.0.0.1:8336")
+        default_factory=lambda: os.getenv(
+            "INFERENCE_HOST",
+            default_inference_host_for_engine(os.getenv("INFERENCE_ENGINE", "qwen3-5")),
+        )
     )
-    inference_model: str = field(default_factory=lambda: os.getenv("INFERENCE_MODEL", "gemma4"))
+    inference_host_explicit: bool = field(default_factory=lambda: "INFERENCE_HOST" in os.environ)
+    inference_model: str = field(default_factory=lambda: os.getenv("INFERENCE_MODEL", "auto"))
 
     state_dir: Path = field(
         default_factory=lambda: Path(
@@ -98,6 +149,12 @@ class Config:
         self.scale_microcloud_script = self.scripts_dir / "scale_microcloud.sh"
         self.verify_cluster_health_script = self.scripts_dir / "verify_cluster_health.sh"
         self.add_cluster_node_script = self.scripts_dir / "add_cluster_node.sh"
+        self.preflight_script = self.scripts_dir / "preflight.sh"
+        self.power_management_script = self.scripts_dir / "power_management.sh"
+        self.pkg_cache_script = self.scripts_dir / "pkg_cache.sh"
+        self.dr_demo_script = self.scripts_dir / "dr_demo.sh"
+        self.cluster_manager_script = self.scripts_dir / "cluster_manager.sh"
+        self.versions_file = self.repo_root / "versions.env"
 
         self.history_file = self.state_dir / "deployment_history.json"
         self.context_file = self.state_dir / "conversation_context.json"

@@ -425,6 +425,16 @@ class ClusterVerifier:
                 failures.append(f"{node}: {self._compact(output) or 'plane check failed'}")
 
         initiator = f"{prefix}-node-1"
+        encap_rc, encap_output = self._run_in_node(
+            initiator,
+            ["microovn.ovn-sbctl", "--columns=ip", "list", "Encap"],
+        )
+        if encap_rc == 0 and re.search(r"\bip\s*:", encap_output):
+            for index in range(1, expected_nodes + 1):
+                ovn_ip = str(ovn_network[index + 9])
+                if ovn_ip not in encap_output:
+                    failures.append(f"OVN Encap missing underlay IP {ovn_ip}")
+
         for option in ("cluster_network", "public_network"):
             returncode, config_output = self._run_in_node(
                 initiator,

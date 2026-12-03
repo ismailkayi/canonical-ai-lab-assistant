@@ -1534,3 +1534,183 @@ def test_unavailable_capacity_after_yes_blocks_execution_and_closes_native_call(
         "Pool resource metrics are unavailable"
         in orchestrator.ai_engine.conversation_history[-1]["content"]
     )
+
+
+def test_standard_deploy_resolves_non_overlapping_uplink_nat_cidr(config) -> None:
+    orchestrator = LabOrchestrator(config)
+    orchestrator.cluster_verifier.workspace_exists = lambda _workspace: False
+    occupied = [ipaddress.ip_network("172.30.10.0/24")]
+    orchestrator._occupied_ipv4_networks = lambda: occupied
+    capacity = CapacitySnapshot(
+        cpu_available=32,
+        ram_available_mb=64 * 1024,
+        storage_available_gib=1000,
+    )
+
+    resolved, topology = orchestrator._resolve_deployment_parameters(
+        {"nodes": 3, "user_prefix": "demo"},
+        capacity,
+    )
+
+    uplink = ipaddress.ip_network(resolved["uplink_cidr"])
+    assert uplink.subnet_of(ipaddress.ip_network("172.30.0.0/16"))
+    assert not uplink.overlaps(occupied[0])
+    assert topology.uplink_cidr == resolved["uplink_cidr"]
+
+
+def test_read_only_status_actions_execute_without_approval_while_mutations_require_approval(
+    config,
+) -> None:
+    orchestrator = LabOrchestrator(config)
+    orchestrator._collect_host_state = lambda force=False: host_state()
+    orchestrator.cluster_verifier.workspace_exists = lambda _workspace: False
+    orchestrator._run_host_cmd = lambda *_args, **_kwargs: ""
+    executed = []
+    orchestrator._execute_action = lambda action, params: (
+        executed.append((action, dict(params))) or "status: ok"
+    )
+    orchestrator._record_deployment = lambda *args: None
+    orchestrator.ai_engine.feed_tool_result = lambda *_args: {
+        "action": None,
+        "message": "Status checked.",
+    }
+
+    # Read-only status action runs immediately without __CONFIRM__
+    status_reply = orchestrator._run_agent_loop(
+        "check dr status",
+        {"action": "manage_dr_demo", "parameters": {"action": "status"}, "message": "Checking DR"},
+    )
+    assert status_reply == "Status checked."
+    assert executed == [("manage_dr_demo", {"action": "status"})]
+
+    # Mutating DR deploy builds a 6-node capacity plan and demands confirmation
+    deploy_reply = orchestrator._run_agent_loop(
+        "deploy a 2-site DR demo",
+        {
+            "action": "manage_dr_demo",
+            "parameters": {"action": "deploy", "with_cluster_manager": False},
+            "message": "Preparing 2-site DR demo.",
+        },
+    )
+    assert deploy_reply.startswith("__CONFIRM__:")
+    assert "Nodes: 6" in deploy_reply
+    assert len(executed) == 1
+
+
+def test_power_and_demo_intent_fallbacks_route_cleanly(config) -> None:
+    orchestrator = LabOrchestrator(config)
+    resolve = orchestrator._resolve_tool_action
+
+    assert resolve("tool_call", "", "", {}, "run preflight readiness check") == "run_preflight_check"
+    assert resolve("tool_call", "", "", {}, "set up a 2-site dr demo") == "manage_dr_demo"
+    assert resolve("tool_call", "", "", {}, "install cluster manager") == "manage_cluster_manager"
+    assert resolve("tool_call", "", "", {}, "stop lab_microcloud environment") == "manage_environment_power"
+    assert resolve("tool_call", "", "", {}, "warm snap cache") == "manage_package_cache"
+
+
+def test_pending_plan_supports_questions_and_conversational_revisions(config) -> None:
+    orchestrator = LabOrchestrator(config)
+    orchestrator._refresh_ai_environment_context = lambda: None
+    orchestrator._collect_host_state = lambda force=False: host_state()
+    orchestrator.cluster_verifier.workspace_exists = lambda _workspace: False
+    orchestrator.cluster_verifier.verify = lambda _workspace, **_kwargs: healthy_report()
+
+    calls: list[str] = []
+
+    def fake_chat(prompt: str):
+        calls.append(prompt)
+        if "Revise the previous unapproved" in prompt:
+            return {
+                "action": "deploy_microcloud",
+                "parameters": {"nodes": 4, "user_prefix": "demo"},
+                "message": "Updated to a 4-node self-healing demo.",
+            }
+        return {
+            "action": "deploy_microcloud",
+            "parameters": {"nodes": 3, "user_prefix": "demo"},
+            "message": "Initial 3-node demo.",
+        }
+
+    orchestrator.ai_engine.chat = fake_chat
+    orchestrator.ai_engine.answer_pending_plan_question = (
+        lambda _plan, _q: "No, 3 idle lab VMs use minimal CPU until workloads run."
+    )
+
+    first = orchestrator._process_user_input("Set up a demo")
+    assert first.startswith("__CONFIRM__:")
+    assert "Nodes: 3" in first
+
+    # Asking a question keeps the pending plan intact and answers it inline
+    question_reply = orchestrator._process_user_input("Will this slow down my laptop?")
+    assert question_reply.startswith("__CONFIRM__:No, 3 idle lab VMs")
+    assert orchestrator.approval_manager.pending is not None
+    assert orchestrator.approval_manager.pending.topology.nodes == 3
+
+    # Requesting a change cancels the 3-node plan and builds a 4-node plan
+    revised = orchestrator._process_user_input("Use 4 nodes instead")
+    assert revised.startswith("__CONFIRM__:")
+    assert "Nodes: 4" in revised
+    assert orchestrator.approval_manager.pending.topology.nodes == 4
+
+
+def test_cross_tool_parameter_aliases_are_normalized_for_local_models(config) -> None:
+    orchestrator = LabOrchestrator(config)
+    normalized = orchestrator._normalize_model_parameters(
+        "deploy_microcloud",
+        {
+            "node_count": 4,
+            "node_ram_gb": 8,
+            "root_disk_gb": 40,
+            "ceph_disk_gb": 50,
+        },
+    )
+
+    assert normalized == {
+        "nodes": 4,
+        "node_memory_mb": 8192,
+        "root_disk_gib": 40,
+        "ceph_disk_gib": 50,
+    }
+
+
+def test_validation_failure_includes_deterministic_capacity_recovery_hints(config) -> None:
+    orchestrator = LabOrchestrator(config)
+    orchestrator._host_state_cache = {
+        "environments": [
+            {
+                "name": "old-demo-microcloud",
+                "nodes": 3,
+                "active_nodes": 3,
+                "stopped_nodes": 0,
+                "total_cpu": 12,
+                "total_ram_gb": 24,
+            }
+        ]
+    }
+    oversized_plan = ExecutionPlan(
+        action="deploy_microcloud",
+        parameters={"nodes": 5},
+        summary="Oversized cluster",
+        topology=TopologySpec(
+            nodes=5,
+            node_cpu=8,
+            node_memory_mb=16 * 1024,
+            root_disk_gib=40,
+            ceph_disk_gib=50,
+            ceph_disks_per_node=1,
+        ),
+        capacity=CapacitySnapshot(
+            cpu_available=12,
+            ram_available_mb=16 * 1024,
+            storage_available_gib=300,
+        ),
+    )
+
+    validation = orchestrator.plan_validator.validate(oversized_plan)
+    message = orchestrator._format_plan_validation_failure(validation.errors, oversized_plan)
+
+    assert "Deterministic recovery options:" in message
+    assert "Largest 3-node cluster that fits right now" in message
+    assert "manage_environment_power(workspace='old_demo_microcloud', action='stop')" in message
+
+

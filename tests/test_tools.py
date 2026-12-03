@@ -109,3 +109,31 @@ def test_sizing_and_deploy_share_exact_resource_schema() -> None:
         "dataset_size_gib",
     ):
         assert recommendation[field] == deployment[field]
+
+
+def test_new_demo_and_ops_tools_validate_parameters_and_exclude_training_modes() -> None:
+    assert validate_tool_parameters("run_preflight_check", {"skip_network": True})[0]
+    assert validate_tool_parameters(
+        "manage_environment_power", {"workspace": "lab_microcloud", "action": "stop"}
+    )[0]
+    assert not validate_tool_parameters(
+        "manage_environment_power", {"workspace": "lab_microcloud", "action": "hibernate"}
+    )[0]
+
+    assert validate_tool_parameters(
+        "manage_dr_demo", {"action": "deploy", "with_cluster_manager": True}
+    )[0]
+    assert validate_tool_parameters("manage_dr_demo", {"action": "reset"})[0]
+
+    assert validate_tool_parameters("manage_cluster_manager", {"action": "deploy"})[0]
+    assert not validate_tool_parameters("manage_cluster_manager", {"action": "enroll"})[0]
+    assert validate_tool_parameters(
+        "manage_cluster_manager", {"action": "enroll", "workspace": "lab_microcloud"}
+    )[0]
+    # Training profiles / participant counts are intentionally excluded from tool schemas
+    assert not validate_tool_parameters(
+        "manage_cluster_manager", {"action": "deploy", "profile": "training"}
+    )[0]
+
+    assert validate_tool_parameters("manage_package_cache", {"action": "warm"})[0]
+

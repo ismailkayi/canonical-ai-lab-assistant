@@ -40,7 +40,7 @@ def test_fit_includes_root_and_ceph_storage() -> None:
 @pytest.mark.parametrize("osds", [1, 2, 8])
 @pytest.mark.parametrize("local", [0, 10])
 def test_automatic_sizing_stays_within_feasible_budgets(profile, nodes, osds, local) -> None:
-    for multiplier in (1, 2, 20):
+    for multiplier in (2, 4, 20):
         budget = {
             "cpu_cores": nodes * multiplier,
             "ram_total_mb": nodes * 4096 * multiplier,
@@ -55,10 +55,22 @@ def test_automatic_sizing_stays_within_feasible_budgets(profile, nodes, osds, lo
             local_disk_gib=local,
         )
 
+        assert sizing.node_cpu >= 2
         assert sizing.fits_host()
         assert sizing.total_cpu() <= budget["cpu_cores"]
         assert sizing.topology.total_ram_mb <= budget["ram_total_mb"]
         assert sizing.total_storage_gb() <= budget["storage_available_gib"]
+
+
+def test_automatic_sizing_enforces_workable_two_vcpu_floor() -> None:
+    sizing = SizingAdvisor().host_aware_size(
+        {"cpu_cores": 3, "ram_total_mb": 12 * 1024, "storage_available_gib": 300},
+        nodes=3,
+        residual_capacity=True,
+    )
+
+    assert sizing.node_cpu == 2
+    assert not sizing.fits_host()
 
 
 def test_performance_sizing_does_not_overrun_the_reported_storage_budget() -> None:

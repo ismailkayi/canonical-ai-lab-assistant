@@ -202,3 +202,22 @@ def test_lxd_name_conflicts_fails_closed_on_unreadable_list(monkeypatch) -> None
         assert "LXD unavailable" in str(exc)
     else:
         raise AssertionError("unreadable LXD namespace must fail closed")
+
+
+class SegregatedEncapMismatchVerifier(SegregatedVerifier):
+    def _run_in_node(self, node, command):
+        if command[:2] == ["microovn.ovn-sbctl", "--columns=ip"]:
+            return (
+                0,
+                'ip                  : "172.28.42.10"\nip                  : "172.28.42.11"\n',
+            )
+        return super()._run_in_node(node, command)
+
+
+def test_verification_detects_missing_ovn_encap_underlay_ip() -> None:
+    report = SegregatedEncapMismatchVerifier().verify("lab_microcloud")
+
+    check = next(item for item in report.checks if item.name == "segregated-networks")
+    assert report.status == "partial"
+    assert "OVN Encap missing underlay IP 172.28.42.12" in check.detail
+

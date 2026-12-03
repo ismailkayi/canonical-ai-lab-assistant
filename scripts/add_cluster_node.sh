@@ -91,6 +91,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TERRAFORM_DIR="${REPO_ROOT}/terraform"
 PLAYBOOKS_DIR="${REPO_ROOT}/playbooks"
+# shellcheck source=versions_lib.sh
+source "${SCRIPT_DIR}/versions_lib.sh"
+load_lab_versions "${REPO_ROOT}/versions.env"
+# shellcheck source=pkg_cache.sh
+source "${SCRIPT_DIR}/pkg_cache.sh"
 
 LXD_PREFIX="${WORKSPACE//_/-}"
 INITIATOR_NODE="${LXD_PREFIX}-node-1"
@@ -175,6 +180,7 @@ if ! [[ "${SPEC_RESOURCE_NAMESPACE}" =~ ^[0-9a-f]{8}$ ]]; then
     exit 1
 fi
 SPEC_NETWORK_MODE=$(spec_value_optional network_mode)
+SPEC_UPLINK_CIDR=$(spec_value_optional uplink_cidr)
 SPEC_OVN_UNDERLAY_CIDR=$(spec_value_optional ovn_underlay_cidr)
 SPEC_CEPH_NETWORK_CIDR=$(spec_value_optional ceph_network_cidr)
 
@@ -276,6 +282,8 @@ echo ""
 # -----------------------------------------------------------------------
 log_info "[PHASE 1] Provisioning ${ADD_NODES} new VM(s) with OpenTofu..."
 
+pkg_cache_auto_prepare "${SPEC_LXD_NETWORK}" "${SPEC_LXD_POOL}"
+
 PLAN_FILE=$(mktemp)
 trap 'rm -f "${PLAN_FILE}"' EXIT
 tofu plan -input=false -parallelism=1 -out="${PLAN_FILE}" \
@@ -290,16 +298,25 @@ tofu plan -input=false -parallelism=1 -out="${PLAN_FILE}" \
     -var="ceph_disks_per_node=${CEPH_DISKS_PER_NODE}" \
     -var="local_disk_size_gib=${LOCAL_DISK_GIB}" \
     -var="microcloud_network_mode=${SPEC_NETWORK_MODE}" \
+    -var="microcloud_uplink_cidr=${SPEC_UPLINK_CIDR}" \
     -var="microcloud_ovn_underlay_cidr=${SPEC_OVN_UNDERLAY_CIDR}" \
     -var="microcloud_ceph_network_cidr=${SPEC_CEPH_NETWORK_CIDR}"
 tofu apply -auto-approve -parallelism=1 "${PLAN_FILE}"
 
 log_success "New VMs provisioned"
 
+# Stage cached snaps onto newly added VMs before Ansible runs.
+# Reference serial markers lxd_ceph--disk--$index and lxd_local--disk remain enforced by microcloud.yml.
+NEW_NODE_VMS=()
+for i in $(seq $(( CURRENT_NODES + 1 )) "${NEW_TOTAL}"); do
+    NEW_NODE_VMS+=("${LXD_PREFIX}-node-${i}")
+done
+pkg_cache_stage_to_vms "${NEW_NODE_VMS[@]}"
+
 # -----------------------------------------------------------------------
-# Phase 2: Prepare new nodes only (install snaps, wait for boot)
+# Phase 2 & 3: Prepare new nodes and enroll them idempotently via Ansible
 # -----------------------------------------------------------------------
-log_info "[PHASE 2] Preparing new node(s) (snaps, boot wait)..."
+log_info "[PHASE 2] Preparing new node(s) and enrolling into MicroCloud cluster via Ansible..."
 
 INVENTORY_FILE="${REPO_ROOT}/inventory_${WORKSPACE}.yaml"
 if [[ ! -f "${INVENTORY_FILE}" ]]; then
@@ -307,156 +324,20 @@ if [[ ! -f "${INVENTORY_FILE}" ]]; then
     exit 1
 fi
 
-# Build limit pattern for only the new nodes
-NEW_NODE_LIMIT=""
-for i in $(seq $(( CURRENT_NODES + 1 )) "${NEW_TOTAL}"); do
-    [[ -n "${NEW_NODE_LIMIT}" ]] && NEW_NODE_LIMIT+=","
-    NEW_NODE_LIMIT+="${LXD_PREFIX}-node-${i}"
-done
-
-# Run only Play 1 (Prepare MicroCloud Nodes) on the new nodes.
-# Play 2 (Bootstrap) is skipped because --limit excludes microcloud[0] unless
-# it happens to be a new node (which it won't be for add operations).
 ansible-playbook \
     -i "${INVENTORY_FILE}" \
-    --limit "${NEW_NODE_LIMIT}" \
+    -e "lxd_channel=${LXD_CHANNEL}" \
+    -e "microceph_channel=${MICROCEPH_CHANNEL}" \
+    -e "microovn_channel=${MICROOVN_CHANNEL}" \
+    -e "microcloud_channel=${MICROCLOUD_CHANNEL}" \
     "${PLAYBOOKS_DIR}/microcloud.yml"
-
-log_success "New nodes prepared"
-
-# -----------------------------------------------------------------------
-# Phase 3: Expand cluster via 'microcloud preseed' on initiator + joiners
-# -----------------------------------------------------------------------
-log_info "[PHASE 3] Expanding cluster via 'microcloud preseed'..."
-
-# Derive lookup subnet from the initiator's primary IP
-LOOKUP_SUBNET=$(lxc exec "${INITIATOR_NODE}" -- bash -c \
-    "ip -4 route get 1.1.1.1 | awk '/src/ {for(i=1;i<=NF;i++) if(\$i==\"src\") print \$(i+1)}'" \
-    2>/dev/null | head -1 | sed 's/\.[0-9]*$/.0\/24/')
-
-# Build the preseed YAML for add operation.
-# Key: initiator is NOT in the systems list → isBootstrap()=false → add mode.
-ADD_PRESEED="initiator: ${INITIATOR_NODE}
-lookup_subnet: ${LOOKUP_SUBNET}
-session_passphrase: microcloud-lab-session-passphrase
-systems:"
-
-cidr_host_address() {
-    local cidr="$1"
-    local offset="$2"
-    python3 - "${cidr}" "${offset}" <<'PY'
-import ipaddress
-import sys
-
-print(ipaddress.ip_network(sys.argv[1], strict=True)[int(sys.argv[2])])
-PY
-}
-
-for i in $(seq $(( CURRENT_NODES + 1 )) "${NEW_TOTAL}"); do
-    node_name="${LXD_PREFIX}-node-${i}"
-
-    if [[ "${SPEC_NETWORK_MODE}" == "fully-segregated-4nic" ]]; then
-        OVN_IFACE="ovn-uplink"
-        OVN_UNDERLAY_IP=$(cidr_host_address "${SPEC_OVN_UNDERLAY_CIDR}" $((i + 9)))
-    else
-        OVN_IFACE=$(lxc exec "${node_name}" -- bash -c "
-            primary=\$(ip -4 route show default 2>/dev/null | awk '/default/ {print \$5; exit}')
-            for iface in \$(ip -o link show | awk -F': ' '!/lo/ {print \$2}' | cut -d'@' -f1); do
-                [ \"\$iface\" = \"\$primary\" ] && continue
-                ip -4 addr show \"\$iface\" | grep -q 'inet ' || { echo \"\$iface\"; break; }
-            done
-        " 2>/dev/null | tr -d '[:space:]')
-        OVN_UNDERLAY_IP=""
-    fi
-
-    if [[ "${LOCAL_DISK_GIB}" -gt 0 ]]; then
-        LOCAL_DISK=$(lxc exec "${node_name}" -- bash -c "
-            serial='lxd_local--disk'
-            lsblk -dn -o NAME,SERIAL | awk -v serial=\"\$serial\" '\$2 == serial {print \"/dev/\" \$1; exit}'
-        " 2>/dev/null | tr -d '[:space:]')
-        if [[ -z "${LOCAL_DISK}" ]]; then
-            log_error "${node_name}: expected local disk serial lxd_local--disk was not found"
-            exit 1
-        fi
-    else
-        LOCAL_DISK=""
-    fi
-
-    readarray -t CEPH_DISK_LIST < <(lxc exec "${node_name}" -- bash -c "
-        expected=${CEPH_DISKS_PER_NODE}
-        for index in \$(seq 1 \"\$expected\"); do
-            serial=\"lxd_ceph--disk--\$index\"
-            path=\$(lsblk -dn -o NAME,SERIAL | awk -v serial=\"\$serial\" '\$2 == serial {print \"/dev/\" \$1; exit}')
-            [ -n \"\$path\" ] && echo \"\$path\"
-        done
-    " 2>/dev/null)
-
-    if [[ "${#CEPH_DISK_LIST[@]}" -ne "${CEPH_DISKS_PER_NODE}" ]]; then
-        log_error "${node_name}: expected ${CEPH_DISKS_PER_NODE} Ceph disk(s), detected ${#CEPH_DISK_LIST[@]}"
-        exit 1
-    fi
-
-    ADD_PRESEED+="
-  - name: ${node_name}
-    ovn_uplink_interface: ${OVN_IFACE}"
-    if [[ -n "${OVN_UNDERLAY_IP}" ]]; then
-        ADD_PRESEED+="
-    ovn_underlay_ip: ${OVN_UNDERLAY_IP}"
-    fi
-    if [[ ${#CEPH_DISK_LIST[@]} -gt 0 ]]; then
-        ADD_PRESEED+="
-    storage:
-      ceph:"
-        for disk in "${CEPH_DISK_LIST[@]}"; do
-            ADD_PRESEED+="
-        - path: ${disk}
-          wipe: true"
-        done
-        if [[ -n "${LOCAL_DISK}" ]]; then
-            ADD_PRESEED+="
-      local:
-        path: ${LOCAL_DISK}
-        wipe: true"
-        fi
-    fi
-
-    log_info "  ${node_name}: OVN=${OVN_IFACE:-?}  Underlay=${OVN_UNDERLAY_IP:-shared}  Ceph=${CEPH_DISK_LIST[*]:-none}  Local=${LOCAL_DISK:-none}"
-done
-
-# Start preseed on joiner nodes first (they enter joining session)
-JOINER_PIDS=()
-for i in $(seq $(( CURRENT_NODES + 1 )) "${NEW_TOTAL}"); do
-    node_name="${LXD_PREFIX}-node-${i}"
-    echo "${ADD_PRESEED}" | lxc exec "${node_name}" -- microcloud preseed &
-    JOINER_PIDS+=($!)
-done
-
-# Brief pause to let joiners start their session
-sleep 3
-
-# Run preseed on the initiator (enters initiating/add session)
-log_info "Running microcloud preseed on ${INITIATOR_NODE} (add mode)..."
-echo "${ADD_PRESEED}" | lxc exec "${INITIATOR_NODE}" -- microcloud preseed
-
-# Wait for all joiner processes to complete
-JOINER_FAILED=false
-for pid in "${JOINER_PIDS[@]}"; do
-    if ! wait "${pid}"; then
-        JOINER_FAILED=true
-    fi
-done
-
-if [[ "${JOINER_FAILED}" == "true" ]]; then
-    log_error "One or more joiner preseed processes failed"
-    exit 1
-fi
 
 log_success "Cluster expanded to ${NEW_TOTAL} nodes"
 
 # -----------------------------------------------------------------------
-# Phase 4: Verify expanded cluster
+# Phase 3: Verify expanded cluster
 # -----------------------------------------------------------------------
-log_info "[PHASE 4] Verifying expanded cluster..."
+log_info "[PHASE 3] Verifying expanded cluster..."
 "${SCRIPT_DIR}/verify_cluster_health.sh" --workspace="${WORKSPACE}"
 
 log_success "Done — workspace: ${WORKSPACE}  nodes: ${NEW_TOTAL}"

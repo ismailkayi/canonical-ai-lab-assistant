@@ -7,8 +7,9 @@
 terraform {
   required_providers {
     lxd = {
+      # 2.6.1+ waits for asynchronous LXD storage/network operations before reading state.
       source  = "terraform-lxd/lxd"
-      version = "~> 2.4.0"
+      version = "~> 2.6.1"
     }
     local = {
       source  = "hashicorp/local"
@@ -148,6 +149,17 @@ variable "microcloud_network_mode" {
   }
 }
 
+variable "microcloud_uplink_cidr" {
+  description = "Per-lab OVN uplink /24; host-side uplink bridge owns .1/24 with NAT for external access. Empty keeps a legacy IP-free bridge."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.microcloud_uplink_cidr == "" || can(cidrhost(var.microcloud_uplink_cidr, 200))
+    error_message = "microcloud_uplink_cidr must be empty or an IPv4 subnet with at least 200 host addresses."
+  }
+}
+
 variable "microcloud_ovn_underlay_cidr" {
   description = "Static IPv4 subnet for the dedicated OVN Geneve underlay"
   type        = string
@@ -194,6 +206,7 @@ locals {
   # LXD names must not contain underscores
   lxd_prefix            = replace(local.env_id, "_", "-")
   segregated_networking = var.microcloud_network_mode == "fully-segregated-4nic"
+  uplink_gateway_ipv4   = var.microcloud_uplink_cidr != "" ? "${cidrhost(var.microcloud_uplink_cidr, 1)}/${split("/", var.microcloud_uplink_cidr)[1]}" : "none"
   nic_planes            = ["mgmt0", "ovn-uplink", "ovn-underlay", "ceph-general"]
   node_macs = [
     for node_index in range(var.microcloud_node_count) : {
@@ -239,18 +252,25 @@ resource "lxd_profile" "lab_base" {
 }
 
 # -----------------------------------------------------------------------
-# OVN uplink bridge (IP-free, dedicated for MicroOVN)
+# OVN uplink bridge (guest NIC stays IP-free; host bridge acts as NAT gateway when uplink CIDR is set)
 # -----------------------------------------------------------------------
 
 resource "lxd_network" "ovn_uplink" {
   name = "ca-${var.resource_namespace}-up"
   type = "bridge"
-  config = {
-    "ipv4.address"                          = "none"
-    "ipv6.address"                          = "none"
-    "user.canonical-ai-lab-assistant.owner" = local.env_id
-    "user.canonical-ai-lab-assistant.role"  = "ovn-uplink"
-  }
+  config = merge(
+    {
+      "ipv4.address"                          = local.uplink_gateway_ipv4
+      "ipv6.address"                          = "none"
+      "user.canonical-ai-lab-assistant.owner" = local.env_id
+      "user.canonical-ai-lab-assistant.role"  = "ovn-uplink"
+    },
+    var.microcloud_uplink_cidr != "" ? {
+      "ipv4.nat"                             = "true"
+      "ipv4.dhcp"                            = "false"
+      "user.canonical-ai-lab-assistant.cidr" = var.microcloud_uplink_cidr
+    } : {}
+  )
 }
 
 # These bridges deliberately have no host address or DHCP. The guest receives
@@ -346,27 +366,23 @@ resource "lxd_instance" "microcloud_nodes" {
     memory = "${var.microcloud_node_memory_mb}MiB"
   }
 
-  # eth1 — dedicated OVN uplink NIC (no IP)
+  # eth1 — dedicated OVN uplink NIC (guest side remains IP-free)
   device {
     name = "eth1"
     type = "nic"
-    properties = merge(
-      { network = lxd_network.ovn_uplink.name },
-      local.segregated_networking ? { hwaddr = local.node_macs[count.index]["ovn-uplink"] } : {}
-    )
+    properties = {
+      network = lxd_network.ovn_uplink.name
+      hwaddr  = local.node_macs[count.index]["ovn-uplink"]
+    }
   }
 
-  # Override the profile's management device only in segregated mode so
-  # cloud-init can match and rename it deterministically.
-  dynamic "device" {
-    for_each = local.segregated_networking ? [1] : []
-    content {
-      name = "eth0"
-      type = "nic"
-      properties = {
-        network = var.lxd_network_name
-        hwaddr  = local.node_macs[count.index]["mgmt0"]
-      }
+  # Explicit management device with deterministic MAC so cloud-init matches it in both modes.
+  device {
+    name = "eth0"
+    type = "nic"
+    properties = {
+      network = var.lxd_network_name
+      hwaddr  = local.node_macs[count.index]["mgmt0"]
     }
   }
 
@@ -423,7 +439,7 @@ resource "lxd_instance" "microcloud_nodes" {
     }
   }
 
-  config = merge({
+  config = {
     "user.user-data"                        = <<-EOT
       #cloud-config
       ssh_authorized_keys:
@@ -431,50 +447,57 @@ resource "lxd_instance" "microcloud_nodes" {
     EOT
     "user.canonical-ai-lab-assistant.owner" = local.env_id
     "user.canonical-ai-lab-assistant.role"  = "microcloud-node"
-    }, local.segregated_networking ? {
     "cloud-init.network-config" = yamlencode({
       version = 2
-      ethernets = {
-        mgmt0 = {
-          match    = { macaddress = local.node_macs[count.index]["mgmt0"] }
-          set-name = "mgmt0"
-          dhcp4    = true
-          dhcp6    = false
-        }
-        ovn-uplink = {
-          match      = { macaddress = local.node_macs[count.index]["ovn-uplink"] }
-          set-name   = "ovn-uplink"
-          dhcp4      = false
-          dhcp6      = false
-          accept-ra  = false
-          link-local = []
-          optional   = true
-        }
-        ovn-underlay = {
-          match      = { macaddress = local.node_macs[count.index]["ovn-underlay"] }
-          set-name   = "ovn-underlay"
-          dhcp4      = false
-          dhcp6      = false
-          accept-ra  = false
-          link-local = []
-          addresses = [
-            "${cidrhost(var.microcloud_ovn_underlay_cidr, count.index + 10)}/${split("/", var.microcloud_ovn_underlay_cidr)[1]}"
-          ]
-        }
-        ceph-general = {
-          match      = { macaddress = local.node_macs[count.index]["ceph-general"] }
-          set-name   = "ceph-general"
-          dhcp4      = false
-          dhcp6      = false
-          accept-ra  = false
-          link-local = []
-          addresses = [
-            "${cidrhost(var.microcloud_ceph_network_cidr, count.index + 10)}/${split("/", var.microcloud_ceph_network_cidr)[1]}"
-          ]
-        }
-      }
+      ethernets = merge(
+        {
+          mgmt0 = merge(
+            {
+              match = { macaddress = local.node_macs[count.index]["mgmt0"] }
+              dhcp4 = true
+              dhcp6 = false
+            },
+            local.segregated_networking ? { set-name = "mgmt0" } : {}
+          )
+          ovn-uplink = merge(
+            {
+              match      = { macaddress = local.node_macs[count.index]["ovn-uplink"] }
+              dhcp4      = false
+              dhcp6      = false
+              accept-ra  = false
+              link-local = []
+              optional   = true
+            },
+            local.segregated_networking ? { set-name = "ovn-uplink" } : {}
+          )
+        },
+        local.segregated_networking ? {
+          ovn-underlay = {
+            match      = { macaddress = local.node_macs[count.index]["ovn-underlay"] }
+            set-name   = "ovn-underlay"
+            dhcp4      = false
+            dhcp6      = false
+            accept-ra  = false
+            link-local = []
+            addresses = [
+              "${cidrhost(var.microcloud_ovn_underlay_cidr, count.index + 10)}/${split("/", var.microcloud_ovn_underlay_cidr)[1]}"
+            ]
+          }
+          ceph-general = {
+            match      = { macaddress = local.node_macs[count.index]["ceph-general"] }
+            set-name   = "ceph-general"
+            dhcp4      = false
+            dhcp6      = false
+            accept-ra  = false
+            link-local = []
+            addresses = [
+              "${cidrhost(var.microcloud_ceph_network_cidr, count.index + 10)}/${split("/", var.microcloud_ceph_network_cidr)[1]}"
+            ]
+          }
+        } : {}
+      )
     })
-  } : {})
+  }
 }
 
 # -----------------------------------------------------------------------
@@ -497,7 +520,14 @@ resource "local_file" "ansible_inventory" {
               microcloud_ovn_underlay_cidr = var.microcloud_ovn_underlay_cidr
               microcloud_ceph_network_ip   = local.segregated_networking ? cidrhost(var.microcloud_ceph_network_cidr, index(lxd_instance.microcloud_nodes[*].name, name) + 10) : ""
               microcloud_ceph_network_cidr = var.microcloud_ceph_network_cidr
+              microcloud_uplink_cidr       = var.microcloud_uplink_cidr
             }
+          }
+          vars = {
+            microcloud_network_mode      = var.microcloud_network_mode
+            microcloud_ovn_underlay_cidr = var.microcloud_ovn_underlay_cidr
+            microcloud_ceph_network_cidr = var.microcloud_ceph_network_cidr
+            microcloud_uplink_cidr       = var.microcloud_uplink_cidr
           }
         }
       }
@@ -559,6 +589,7 @@ output "deployment_spec" {
     ceph_disks_per_node = var.ceph_disks_per_node
     local_disk_gib      = var.local_disk_size_gib
     network_mode        = var.microcloud_network_mode
+    uplink_cidr         = var.microcloud_uplink_cidr
     ovn_underlay_cidr   = var.microcloud_ovn_underlay_cidr
     ceph_network_cidr   = var.microcloud_ceph_network_cidr
   }

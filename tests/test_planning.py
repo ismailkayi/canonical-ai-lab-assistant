@@ -8,6 +8,7 @@ from lab_ai_assistant.planning import (
     PlanValidator,
     TopologySpec,
     classify_confirmation,
+    classify_pending_plan_input,
 )
 
 
@@ -130,11 +131,22 @@ def test_delete_plan_requires_and_hashes_exact_state_identity() -> None:
     assert bound.digest != changed.digest
 
 
-@pytest.mark.parametrize("message", ["yes", "evet", "confirm"])
+@pytest.mark.parametrize("message", ["yes", "y", "confirm", "proceed", "approve"])
 def test_confirmation_classification(message: str) -> None:
     assert classify_confirmation(message) == "approve"
     assert classify_confirmation("no") == "reject"
     assert classify_confirmation("change the RAM") == "other"
+    # Non-English confirmation words are intentionally not accepted
+    assert classify_confirmation("evet") == "other"
+
+
+def test_pending_plan_input_distinguishes_revise_question_and_ambiguous() -> None:
+    assert classify_pending_plan_input("yes") == "approve"
+    assert classify_pending_plan_input("cancel") == "reject"
+    assert classify_pending_plan_input("use 4 nodes instead") == "revise"
+    assert classify_pending_plan_input("can we add a local ZFS disk?") == "revise"
+    assert classify_pending_plan_input("will this slow down my laptop?") == "question"
+    assert classify_pending_plan_input("maybe") == "ambiguous"
 
 
 def test_fully_segregated_topology_requires_two_distinct_ipv4_planes() -> None:

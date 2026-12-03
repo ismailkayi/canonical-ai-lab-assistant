@@ -56,21 +56,23 @@ def get_tool_definitions() -> dict[str, Any]:
             },
             {
                 "name": "install_inference_snap",
-                "description": "Install the Canonical inference snap used by this assistant.",
+                "description": "Install or switch the Canonical inference snap used by this assistant.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "engine": {
                             "type": "string",
-                            "description": "Snap name (default: gemma4)",
-                            "default": "gemma4",
+                            "description": (
+                                "Snap name (default: qwen3-5; also supports qwen3, gemma4, etc.)."
+                            ),
+                            "default": "qwen3-5",
                         },
                         "model": {
                             "type": "string",
                             "description": (
-                                "Optional model variant to select. Smaller models download "
-                                "faster and need less RAM (gemma4: e2b ~2.9GB, e4b ~5.0GB "
-                                "default, 26b ~15.8GB)."
+                                "Optional model variant to select (e.g. qwen3-5: qwen3.5-4b ~2.9GB "
+                                "for CPU/small hosts, qwen3.5-9b ~5.7GB for GPU/workstations; "
+                                "gemma4: gemma4-e2b ~2.9GB, gemma4-e4b ~5.0GB)."
                             ),
                         },
                     },
@@ -249,6 +251,15 @@ def get_tool_definitions() -> dict[str, Any]:
                             ),
                             "default": "standard-2nic",
                         },
+                        "uplink_cidr": {
+                            "type": "string",
+                            "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$",
+                            "description": (
+                                "Optional advanced override for the per-lab OVN uplink "
+                                "NAT subnet (/24). Omit normally; the system selects a "
+                                "collision-free subnet from 172.30.0.0/16 automatically."
+                            ),
+                        },
                         "ovn_underlay_cidr": {
                             "type": "string",
                             "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$",
@@ -372,6 +383,136 @@ def get_tool_definitions() -> dict[str, Any]:
                     "required": ["workspace"],
                 },
             },
+            {
+                "name": "run_preflight_check",
+                "description": (
+                    "Run a read-only readiness check on the host: KVM/nested virtualization, "
+                    "LXD storage and NAT defaults, host CPU/RAM/disk, Docker/UFW bridge "
+                    "forwarding conflicts, and outbound reachability to Ubuntu/Snap Store. "
+                    "Use before first deployment or when troubleshooting connectivity/setup."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "skip_network": {
+                            "type": "boolean",
+                            "description": "Skip outbound internet endpoint probes when true.",
+                            "default": False,
+                        },
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "manage_environment_power",
+                "description": (
+                    "Start or stop an existing MicroCloud test/demo environment (or 'all' "
+                    "environments, or 'cluster-manager') without deleting its data or state. "
+                    "Useful for freeing RAM temporarily and resuming demos later."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                            "description": (
+                                "Target workspace (e.g. 'lab_microcloud'), 'all' for all "
+                                "MicroCloud environments, or 'cluster-manager'."
+                            ),
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["start", "stop"],
+                            "description": "Power operation to perform.",
+                        },
+                    },
+                    "required": ["workspace", "action"],
+                },
+            },
+            {
+                "name": "manage_dr_demo",
+                "description": (
+                    "Manage a turnkey 2-Site MicroCloud Disaster Recovery (DR) demo "
+                    "(sitea_microcloud leader -> siteb_microcloud standby with live LXD "
+                    "cluster link, sample container/VM workloads, Ceph volume replication, "
+                    "and optional Cluster Manager enrollment). Supports deploy, status, "
+                    "non-destructive reset after failover demos, and destroy."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["deploy", "reset", "status", "destroy"],
+                            "description": (
+                                "deploy creates/resumes both sites + replication; "
+                                "reset restores Site A as leader after a failover test; "
+                                "status inspects current site roles; destroy removes both sites."
+                            ),
+                        },
+                        "with_cluster_manager": {
+                            "type": "boolean",
+                            "description": (
+                                "When deploying, also deploy the demo Cluster Manager service "
+                                "and enroll both DR sites automatically."
+                            ),
+                            "default": False,
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "manage_cluster_manager",
+                "description": (
+                    "Manage the shared MicroCloud Cluster Manager demo service (Keycloak OIDC "
+                    "+ Cluster Manager UI in a dedicated VM) and automatically enroll "
+                    "deployed MicroCloud clusters into it."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["deploy", "enroll", "status", "destroy"],
+                            "description": (
+                                "deploy installs/resumes Cluster Manager; enroll registers an "
+                                "existing MicroCloud workspace (or 'all'); status shows URL and "
+                                "demo credentials; destroy removes Cluster Manager."
+                            ),
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                            "description": (
+                                "Required when action='enroll': workspace name (e.g. "
+                                "'lab_microcloud') or 'all' to enroll all active clusters."
+                            ),
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "manage_package_cache",
+                "description": (
+                    "Check, pre-warm, or disable the host-side download cache (Ubuntu VM base "
+                    "images, apt-cacher-ng proxy with 0.3s fallback, and MicroCloud 3 snaps) "
+                    "to make test and demo deployments much faster."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "warm", "disable"],
+                            "description": "status inspects cache; warm downloads images/snaps & starts APT cache; disable removes APT cache container.",
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
         ]
     }
 
@@ -405,6 +546,8 @@ def validate_tool_parameters(tool_name: str, parameters: dict[str, Any]) -> tupl
             return False, f"Missing required parameter: '{param}'"
 
     for name, value in parameters.items():
+        if value is None:
+            continue
         field = properties[name]
         expected_type = field.get("type")
         if expected_type == "integer" and (not isinstance(value, int) or isinstance(value, bool)):
@@ -440,5 +583,9 @@ def validate_tool_parameters(tool_name: str, parameters: dict[str, Any]) -> tupl
             return False, (
                 "Parameter 'sizing_tier=custom' requires explicit values for: " + ", ".join(missing)
             )
+
+    if tool_name == "manage_cluster_manager" and parameters.get("action") == "enroll":
+        if not str(parameters.get("workspace", "")).strip():
+            return False, "Parameter 'workspace' is required when manage_cluster_manager action='enroll'"
 
     return True, ""

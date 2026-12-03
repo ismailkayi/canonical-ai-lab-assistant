@@ -21,13 +21,18 @@
       retries: 10
       delay: 5
 
+    - name: Wait for cloud-init networking to settle
+      command: cloud-init status --wait
+      changed_when: false
+
     - name: Check required snaps
+      # MicroCloud 3 LTS snap set, in the install order from official MicroCloud docs.
       command: snap list {{ item.name }}
       loop:
-        - { name: 'microcloud', channel: '2/stable' }
-        - { name: 'microceph', channel: 'squid/stable' }
-        - { name: 'microovn', channel: '24.03/stable' }
-        - { name: 'lxd', channel: '5.21/stable' }
+        - { name: 'lxd', channel: "{{ lxd_channel | default('6/stable') }}" }
+        - { name: 'microceph', channel: "{{ microceph_channel | default('tentacle/stable') }}" }
+        - { name: 'microovn', channel: "{{ microovn_channel | default('26.03/stable') }}" }
+        - { name: 'microcloud', channel: "{{ microcloud_channel | default('3/stable') }}" }
       loop_control:
         label: "{{ item.name }}"
       register: snap_checks
@@ -35,31 +40,70 @@
       failed_when: false
 
     - name: Install missing snaps only
-      command: snap install {{ item.item.name }} --channel={{ item.item.channel }}
+      command: snap install {{ item.item.name }} --channel={{ item.item.channel }} --cohort=+
       loop: "{{ snap_checks.results }}"
       loop_control:
         label: "{{ item.item.name }}"
+      register: snap_install_res
+      retries: 5
+      delay: 15
+      until: snap_install_res.rc == 0
       when: item.rc != 0
       changed_when: true
 
-    - name: Wait for fully segregated cloud-init networking
-      command: cloud-init status --wait
+    - name: Check if node is already an active MicroCloud/LXD cluster member
+      command: lxc cluster list --format json
+      register: node_cluster_check
       changed_when: false
-      when: microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
+      failed_when: false
 
-    - name: Detect standard mode OVN uplink interface (no IP assigned, not lo, not primary)
+    - name: Set node_already_clustered fact
+      set_fact:
+        node_already_clustered: >-
+          {{
+            node_cluster_check.rc == 0
+            and (
+              inventory_hostname in (
+                (node_cluster_check.stdout | default('[]', true) | from_json)
+                | map(attribute='server_name')
+                | list
+              )
+            )
+          }}
+
+    - name: Warn about installed snaps that track another channel
+      debug:
+        msg: >-
+          {{ item.item.name }} tracks {{ item.stdout_lines[1].split()[3] }},
+          expected {{ item.item.channel }}. Recreate the environment or upgrade it manually.
+      loop: "{{ snap_checks.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when:
+        - item.rc == 0
+        - (item.stdout_lines | length) > 1
+        - item.stdout_lines[1].split()[3] != item.item.channel
+
+    - name: Detect standard mode OVN uplink interface (prefer hardware/virtio NIC, IP-free)
       # MicroCloud OVN requires a dedicated interface with no IP address.
-      # We find the first interface that has no IPv4 address and is not lo or
-      # the primary (default-route) interface — portable across any LXD VM shape.
+      # Prefer hardware/virtio NICs (/sys/class/net/<iface>/device) so virtual OVS
+      # bridges on existing members are never mistaken for a physical NIC.
       shell: |
         primary="{{ ansible_facts['default_ipv4']['interface'] }}"
+        for iface in $(ip -o link show | awk -F': ' '!/lo/ {print $2}' | cut -d'@' -f1); do
+          [ "$iface" = "$primary" ] && continue
+          [ -e "/sys/class/net/$iface/device" ] || continue
+          ip -4 addr show "$iface" | grep -q 'inet ' || { echo "$iface"; exit 0; }
+        done
         for iface in $(ip -o link show | awk -F': ' '!/lo/ {print $2}' | cut -d'@' -f1); do
           [ "$iface" = "$primary" ] && continue
           ip -4 addr show "$iface" | grep -q 'inet ' || { echo "$iface"; break; }
         done
       register: ovn_iface_detect
       changed_when: false
-      when: microcloud_network_mode | default('standard-2nic') == 'standard-2nic'
+      when:
+        - not node_already_clustered
+        - microcloud_network_mode | default('standard-2nic') == 'standard-2nic'
 
     - name: Verify fully segregated interfaces exist
       command: ip link show dev {{ item }}
@@ -69,13 +113,17 @@
         - ovn-underlay
         - ceph-general
       changed_when: false
-      when: microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
+      when:
+        - not node_already_clustered
+        - microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
 
     - name: Read fully segregated OVN uplink addresses
       command: ip -o address show dev ovn-uplink
       register: ovn_uplink_addresses
       changed_when: false
-      when: microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
+      when:
+        - not node_already_clustered
+        - microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
 
     - name: Fail if fully segregated OVN uplink has an IP address
       fail:
@@ -83,6 +131,7 @@
           The dedicated OVN uplink on {{ inventory_hostname }} must remain IP-free,
           but found: {{ ovn_uplink_addresses.stdout }}
       when:
+        - not node_already_clustered
         - microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
         - ovn_uplink_addresses.stdout is search('inet6? ')
 
@@ -95,7 +144,9 @@
         label: "{{ item.interface }}"
       register: segregated_plane_addresses
       changed_when: false
-      when: microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
+      when:
+        - not node_already_clustered
+        - microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
 
     - name: Fail if fully segregated plane addresses do not match inventory
       fail:
@@ -107,6 +158,7 @@
       loop_control:
         label: "{{ item.item.interface }}"
       when:
+        - not node_already_clustered
         - microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
         - item.stdout | trim != item.item.address
 
@@ -124,6 +176,7 @@
         done
       register: all_ceph_disks_detect
       changed_when: false
+      when: not node_already_clustered
 
     - name: Detect explicitly enabled local ZFS disk
       shell: |
@@ -140,6 +193,7 @@
         echo "$path"
       register: local_disk_detect
       changed_when: false
+      when: not node_already_clustered
 
     - name: Fail if no IP-free uplink interface found
       fail:
@@ -148,28 +202,35 @@
           the OVN uplink on {{ inventory_hostname }}. Ensure each node has a
           dedicated NIC with no IP assigned.
       when:
+        - not node_already_clustered
         - microcloud_network_mode | default('standard-2nic') == 'standard-2nic'
         - ovn_iface_detect.stdout | trim == ""
 
     - name: Set standard mode OVN uplink interface fact
       set_fact:
         ovn_uplink_iface: "{{ ovn_iface_detect.stdout | trim }}"
-      when: microcloud_network_mode | default('standard-2nic') == 'standard-2nic'
+      when:
+        - not node_already_clustered
+        - microcloud_network_mode | default('standard-2nic') == 'standard-2nic'
 
     - name: Set fully segregated OVN uplink interface fact
       set_fact:
         ovn_uplink_iface: ovn-uplink
-      when: microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
+      when:
+        - not node_already_clustered
+        - microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
 
     - name: Set explicitly classified storage paths
       set_fact:
         all_ceph_disk_paths: "{{ all_ceph_disks_detect.stdout_lines | map('trim') | select | list }}"
         local_disk_path: "{{ local_disk_detect.stdout | trim }}"
         expected_ceph_disk_count: "{{ expected_ceph_disks | default(1) | int }}"
+      when: not node_already_clustered
 
     - name: Build Ceph OSD disk list
       set_fact:
         ceph_disk_paths: "{{ all_ceph_disk_paths | reject('equalto', local_disk_path) | list if local_disk_path != '' else all_ceph_disk_paths }}"
+      when: not node_already_clustered
 
     - name: Fail if detected Ceph OSD count differs from the deployment plan
       fail:
@@ -177,7 +238,9 @@
           Expected {{ expected_ceph_disk_count }} Ceph disk(s) on {{ inventory_hostname }},
           but detected {{ ceph_disk_paths | length }}: {{ ceph_disk_paths }}.
           Refusing to guess disk roles.
-      when: ceph_disk_paths | length != expected_ceph_disk_count | int
+      when:
+        - not node_already_clustered
+        - ceph_disk_paths | length != expected_ceph_disk_count | int
 
 # --- Bootstrap the MicroCloud cluster from the first node ---
 - name: Bootstrap MicroCloud Cluster (Node 1)
@@ -189,9 +252,14 @@
       set_fact:
         lookup_subnet: "{{ ansible_facts['default_ipv4']['address'].split('.')[:-1] | join('.') + '.0/24' }}"
 
-    - name: Select non-overlapping OVN subnet base
+    - name: Select OVN uplink subnet base
+      # Labs receive a per-lab uplink /24 whose host-side bridge owns the .1 NAT gateway.
+      # Older labs without microcloud_uplink_cidr fall back to the legacy non-overlapping subnet.
       set_fact:
-        ovn_subnet_base: "{{ '192.168.250' if lookup_subnet.startswith('10.') else '10.250.1' }}"
+        ovn_subnet_base: >-
+          {{ ((microcloud_uplink_cidr | default('')).split('/')[0].split('.')[:3] | join('.'))
+             if (microcloud_uplink_cidr | default('') | length > 0)
+             else ('192.168.250' if lookup_subnet.startswith('10.') else '10.250.1') }}
 
     - name: Read preferred UPLINK network name state in LXD
       command: lxc network show UPLINK
@@ -214,7 +282,17 @@
         ovn_ipv4_gateway: "{{ ovn_subnet_base }}.1/24"
         ovn_ipv4_range: "{{ ovn_subnet_base }}.100-{{ ovn_subnet_base }}.200"
 
-    - name: Write MicroCloud preseed file to /tmp
+    - name: Check if MicroCloud cluster is already initialized
+      command: microcloud cluster list
+      register: cluster_check
+      changed_when: false
+      failed_when: false
+
+    - name: Set cluster_initialized fact
+      set_fact:
+        cluster_initialized: "{{ cluster_check.rc == 0 and (cluster_check.stdout_lines | length) > 1 }}"
+
+    - name: Write MicroCloud preseed file to /tmp (initial bootstrap)
       copy:
         dest: /tmp/microcloud-preseed.yaml
         mode: '0600'
@@ -252,17 +330,13 @@
           {% else %}
             internal_network: {{ lookup_subnet }}
           {% endif %}
+      when: not cluster_initialized
 
     - name: Read preseed file content for stdin
       slurp:
         src: /tmp/microcloud-preseed.yaml
       register: preseed_content
-
-    - name: Check if MicroCloud cluster is already initialized
-      command: microcloud cluster list
-      register: cluster_check
-      changed_when: false
-      failed_when: false
+      when: not cluster_initialized
 
     - name: Start preseed on joiner nodes (async)
       command: microcloud preseed
@@ -273,7 +347,7 @@
       register: joiner_preseed_jobs
       async: 900
       poll: 0
-      when: cluster_check.rc != 0 or cluster_check.stdout_lines | length <= 1
+      when: not cluster_initialized
 
     - name: Apply microcloud preseed on initiator (cluster bootstrap)
       command: microcloud preseed
@@ -281,7 +355,7 @@
         stdin: "{{ preseed_content.content | b64decode }}"
       register: microcloud_init
       changed_when: microcloud_init.rc == 0
-      when: cluster_check.rc != 0 or cluster_check.stdout_lines | length <= 1
+      when: not cluster_initialized
 
     - name: Wait for joiner preseed jobs to complete
       async_status:
@@ -294,6 +368,124 @@
       delay: 5
       changed_when: false
       when: joiner_preseed_jobs is defined and ((joiner_preseed_jobs.results | default([])) | selectattr('ansible_job_id', 'defined') | list | length) > 0
+
+    - name: Read existing LXD cluster members (idempotent scale-out check)
+      command: lxc cluster list --format json
+      register: existing_lxd_members
+      changed_when: false
+      when: cluster_initialized
+
+    - name: Determine new MicroCloud members to add
+      set_fact:
+        missing_microcloud_members: >-
+          {{
+            (
+              groups['microcloud']
+              | reject(
+                  'in',
+                  (existing_lxd_members.stdout | default('[]', true) | from_json)
+                  | map(attribute='server_name')
+                  | list
+                )
+              | list
+            )
+            if cluster_initialized else []
+          }}
+
+    - name: Write MicroCloud scale-out preseed file to /tmp
+      # Official MicroCloud 3 LTS non-interactive member-add preseed:
+      # systems includes only new member(s) (preserving multi-OSD and optional local ZFS disks).
+      copy:
+        dest: /tmp/microcloud-scaleout-preseed.yaml
+        mode: '0600'
+        content: |
+          initiator: {{ inventory_hostname }}
+          lookup_subnet: {{ lookup_subnet }}
+          session_passphrase: microcloud-lab-session-passphrase
+          systems:
+          {% for host in missing_microcloud_members %}
+            - name: {{ host }}
+              ovn_uplink_interface: {{ hostvars[host].ovn_uplink_iface }}
+          {% if hostvars[host].microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic' %}
+              ovn_underlay_ip: {{ hostvars[host].microcloud_ovn_underlay_ip }}
+          {% endif %}
+              storage:
+                ceph:
+          {% for disk in hostvars[host].ceph_disk_paths %}
+                  - path: {{ disk }}
+                    wipe: true
+          {% endfor %}
+          {% if hostvars[host].local_disk_path != '' %}
+                local:
+                  path: {{ hostvars[host].local_disk_path }}
+                  wipe: true
+          {% endif %}
+          {% endfor %}
+      when:
+        - cluster_initialized
+        - (missing_microcloud_members | length) > 0
+
+    - name: Read scale-out preseed file content for stdin
+      slurp:
+        src: /tmp/microcloud-scaleout-preseed.yaml
+      register: scaleout_preseed_content
+      when:
+        - cluster_initialized
+        - (missing_microcloud_members | length) > 0
+
+    - name: Start scale-out preseed on new joiner nodes (async)
+      command: microcloud preseed
+      args:
+        stdin: "{{ scaleout_preseed_content.content | b64decode }}"
+      delegate_to: "{{ item }}"
+      loop: "{{ missing_microcloud_members }}"
+      register: scaleout_joiner_jobs
+      async: 900
+      poll: 0
+      when:
+        - cluster_initialized
+        - (missing_microcloud_members | length) > 0
+
+    - name: Apply scale-out preseed on initiator to enroll new members
+      command: microcloud preseed
+      args:
+        stdin: "{{ scaleout_preseed_content.content | b64decode }}"
+      register: scaleout_initiator
+      changed_when: scaleout_initiator.rc == 0
+      when:
+        - cluster_initialized
+        - (missing_microcloud_members | length) > 0
+
+    - name: Wait for scale-out joiner preseed jobs to complete
+      async_status:
+        jid: "{{ item.ansible_job_id }}"
+      delegate_to: "{{ item.item }}"
+      loop: "{{ (scaleout_joiner_jobs.results | default([])) | selectattr('ansible_job_id', 'defined') | list }}"
+      register: scaleout_joiner_result
+      until: scaleout_joiner_result.finished
+      retries: 120
+      delay: 5
+      changed_when: false
+      when:
+        - scaleout_joiner_jobs is defined
+        - ((scaleout_joiner_jobs.results | default([])) | selectattr('ansible_job_id', 'defined') | list | length) > 0
+
+    - name: Verify all expected MicroCloud members are joined
+      command: lxc cluster list --format json
+      register: final_lxd_members
+      changed_when: false
+      failed_when: >-
+        (
+          groups['microcloud']
+          | reject(
+              'in',
+              (final_lxd_members.stdout | default('[]', true) | from_json)
+              | map(attribute='server_name')
+              | list
+            )
+          | list
+          | length
+        ) > 0
 
     - name: Read OVN UPLINK network state in LXD
       command: lxc network show {{ microcloud_uplink_network_name }}
@@ -313,7 +505,9 @@
       failed_when:
         - uplink_target_create.rc != 0
         - "'already defined' not in (uplink_target_create.stderr | default(''))"
-      when: not ovn_uplink_created
+      when:
+        - not ovn_uplink_created
+        - hostvars[item].ovn_uplink_iface is defined
 
     - name: Finalize OVN UPLINK network cluster-wide if not created
       command: >
@@ -327,6 +521,14 @@
         - uplink_finalize.rc != 0
         - "'already exists' not in (uplink_finalize.stderr | default(''))"
       when: not ovn_uplink_created
+
+    - name: Allow per-lab addresses for network forwards and load balancers on the OVN UPLINK
+      # .224/27 sits outside the .100-.200 range used by OVN routers.
+      command: >
+        lxc network set {{ microcloud_uplink_network_name }}
+        ipv4.routes={{ ovn_subnet_base }}.224/27
+      changed_when: true
+      when: (microcloud_uplink_cidr | default('') | length) > 0
 
     - name: Read OVN default network state in LXD
       command: lxc network show {{ microcloud_ovn_network_name }}
@@ -351,3 +553,32 @@
       command: microcloud cluster list
       register: cluster_list
       changed_when: false
+
+    - name: Wait for Ceph cluster health
+      command: microceph.ceph health
+      register: ceph_health
+      changed_when: false
+      until:
+        - ceph_health.rc == 0
+        - ceph_health.stdout | trim is match('^HEALTH_OK')
+      retries: 30
+      delay: 10
+
+    - name: Read OVN encapsulation addresses
+      command: microovn.ovn-sbctl --columns=ip list Encap
+      register: ovn_encapsulation
+      changed_when: false
+      failed_when: false
+      when: microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
+
+    - name: Verify every node uses its dedicated OVN underlay address
+      assert:
+        that:
+          - hostvars[item].microcloud_ovn_underlay_ip in ovn_encapsulation.stdout
+        fail_msg: >-
+          Deployment completed, but validation FAILED: OVN encapsulation address
+          {{ hostvars[item].microcloud_ovn_underlay_ip }} for {{ item }} was not found.
+      loop: "{{ groups['microcloud'] }}"
+      when:
+        - microcloud_network_mode | default('standard-2nic') == 'fully-segregated-4nic'
+        - ovn_encapsulation.rc == 0

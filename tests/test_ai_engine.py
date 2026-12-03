@@ -576,3 +576,62 @@ def test_observations_are_retained_without_a_native_tool_call(config) -> None:
     count = len(engine.conversation_history)
     engine.cancel_pending_tool_call("unknown", "Normal final response")
     assert len(engine.conversation_history) == count
+
+
+def test_snap_discovery_supports_v2_entrypoints_and_fallback_snap_selection(
+    config, monkeypatch
+) -> None:
+    import json as _json
+    from types import SimpleNamespace
+
+    config.inference_auto_discovery = True
+    config.inference_engine = "qwen3-5"
+    config.inference_engine_explicit = False
+    config.inference_host_explicit = False
+    config.inference_model = "auto"
+
+    # Simulate host where qwen3-5 is not installed yet, but gemma4 is installed and active
+    monkeypatch.setattr(
+        "lab_ai_assistant.ai_engine.shutil.which",
+        lambda name: "/snap/bin/gemma4" if name == "gemma4" else None,
+    )
+    monkeypatch.setattr(
+        "lab_ai_assistant.ai_engine.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=_json.dumps(
+                {
+                    "engine": "nvidia-gpu",
+                    "services": {"server": "active"},
+                    "entrypoints": {"openai": {"url": "http://127.0.0.1:8336/v1"}},
+                    "model": {"name": "gemma4-e4b"},
+                }
+            ),
+            stderr="",
+        ),
+    )
+
+    engine = AIEngine(config)
+    engine._discover_runtime(force=True)
+
+    assert engine.runtime_endpoint == "http://127.0.0.1:8336/v1"
+    assert engine.model == "gemma4-e4b"
+    assert config.inference_engine == "gemma4"
+
+
+def test_native_tool_prompt_omits_raw_json_contract_and_includes_usecase_playbook(config) -> None:
+    engine = AIEngine(config)
+    engine._api_style = "openai"
+    engine._supports_native_tools = True
+    native_prompt = engine._get_default_system_prompt(include_tools=True)
+
+    assert "USE-CASE TO TOPOLOGY PLAYBOOK" in native_prompt
+    assert "Recommend 4 nodes" in native_prompt
+    assert "Use native function/tool calls" in native_prompt
+    assert "OUTPUT CONTRACT:" not in native_prompt
+
+    engine._supports_native_tools = False
+    fallback_prompt = engine._get_default_system_prompt(include_tools=True)
+    assert "OUTPUT CONTRACT:" in fallback_prompt
+    assert "Available tools:" in fallback_prompt
+

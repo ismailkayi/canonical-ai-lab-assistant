@@ -28,7 +28,6 @@ from lab_ai_assistant.doc_fetcher import DocFetcher
 from lab_ai_assistant.planning import (
     CPU_OVERCOMMIT_RATIO,
     LAB_OVERCOMMIT_POLICY,
-    MUTATING_ACTIONS,
     RAM_OVERCOMMIT_RATIO,
     SEGREGATED_NETWORK_MODE,
     STANDARD_NETWORK_MODE,
@@ -41,12 +40,14 @@ from lab_ai_assistant.planning import (
     PlanValidation,
     PlanValidator,
     TopologySpec,
-    classify_confirmation,
+    action_is_mutating,
+    classify_pending_plan_input,
 )
 from lab_ai_assistant.sizing import HostAwareSizing, SizingAdvisor
 from lab_ai_assistant.tools import get_tool_definitions, validate_tool_parameters
 from lab_ai_assistant.ui import ChatUI
 from lab_ai_assistant.verification import ClusterVerifier
+from lab_ai_assistant.versions import load_versions
 
 logger = logging.getLogger(__name__)
 
@@ -103,15 +104,34 @@ class LabOrchestrator:
                 raise RuntimeError(f"{script.name} failed (exit {result.returncode})")
         return "Bootstrap complete. Run 'lab-ai check' to verify the inference service."
 
+    def _build_welcome_host_summary(self) -> str:
+        """Build a concise one-line live host summary for the welcome banner."""
+        try:
+            state = self._collect_host_state()
+            cpu = int(state.get("cpu_cores", 0) or 0)
+            ram_gb = round(int(state.get("ram_total_mb", 0) or 0) / 1024)
+            free_gib = int(state.get("storage_available_gib", 0) or 0)
+            pool = state.get("primary_pool", "default")
+            if not cpu or not ram_gb:
+                return ""
+            return f"Host: {cpu} CPUs · {ram_gb} GB RAM · {free_gib} GiB free in '{pool}'"
+        except Exception:
+            return ""
+
     def start_chat(self):
         """Start interactive chat session."""
         if not self.ai_engine.is_available():
             raise RuntimeError(
-                f"Inference engine not available at {self.config.inference_host}\n"
+                f"Inference engine not available at {self.ai_engine.runtime_endpoint}\n"
                 "Please verify the snap service is running and INFERENCE_HOST points to the correct endpoint."
             )
 
-        self.ui.print_welcome()
+        runtime = self.ai_engine.get_runtime_info()
+        model_label = f"{self.config.inference_engine} · {runtime.get('model', self.config.inference_model)}"
+        self.ui.print_welcome(
+            model_info=model_label,
+            host_summary=self._build_welcome_host_summary(),
+        )
 
         while True:
             try:
@@ -191,6 +211,7 @@ class LabOrchestrator:
                 )
                 return self._compose_user_facing_response(message, reasoning)
 
+            parameters = self._normalize_model_parameters(action, parameters)
             is_valid, error_msg = validate_tool_parameters(action, parameters)
             if not is_valid:
                 feedback = f"Error: tool request rejected by schema validation: {error_msg}"
@@ -206,7 +227,7 @@ class LabOrchestrator:
                 if rendered_plan:
                     self.ui.print_ai_plan(rendered_plan)
 
-            if action in MUTATING_ACTIONS:
+            if action_is_mutating(action, parameters):
                 try:
                     plan = self._build_execution_plan(action, parameters, message, reasoning)
                 except (TypeError, ValueError, RuntimeError) as exc:
@@ -253,10 +274,10 @@ class LabOrchestrator:
                             "Strict capacity failed and lab overcommit was not recommended.",
                         )
                         return (
-                            f"{self._format_plan_validation_failure(validation.errors)}"
+                            f"{self._format_plan_validation_failure(validation.errors, plan)}"
                             f"\n\nAI recommendation: {rationale or 'Use a smaller plan or free another lab.'}"
                         )
-                    feedback = self._format_plan_validation_failure(validation.errors)
+                    feedback = self._format_plan_validation_failure(validation.errors, plan)
                     ai_response = self.ai_engine.feed_tool_result(action, feedback)
                     continue
 
@@ -311,7 +332,14 @@ class LabOrchestrator:
     ) -> ExecutionPlan | None:
         """Return the same plan under bounded lab policy, or None if ineligible."""
         if (
-            plan.action not in {"deploy_microcloud", "add_cluster_node", "scale_environment"}
+            plan.action
+            not in {
+                "deploy_microcloud",
+                "add_cluster_node",
+                "scale_environment",
+                "manage_dr_demo",
+                "manage_cluster_manager",
+            }
             or plan.topology is None
             or plan.capacity is None
             or not strict_errors
@@ -405,18 +433,75 @@ class LabOrchestrator:
             and capacity.cpu_allocated + plan.topology.total_cpu > capacity.cpu_total
         )
 
+    @staticmethod
+    def _normalize_model_parameters(action: str, parameters: Any) -> Any:
+        """Translate cross-tool unit/field aliases commonly emitted by local models."""
+        if not isinstance(parameters, dict):
+            return parameters
+        normalized = dict(parameters)
+        if action in {"deploy_microcloud", "get_sizing_recommendation"}:
+            if "node_count" in normalized and "nodes" not in normalized:
+                normalized["nodes"] = normalized.pop("node_count")
+            if "node_ram_gb" in normalized and "node_memory_mb" not in normalized:
+                ram_gb = normalized.pop("node_ram_gb")
+                if isinstance(ram_gb, int) and not isinstance(ram_gb, bool):
+                    normalized["node_memory_mb"] = ram_gb * 1024
+                else:
+                    normalized["node_memory_mb"] = ram_gb
+            if "root_disk_gb" in normalized and "root_disk_gib" not in normalized:
+                normalized["root_disk_gib"] = normalized.pop("root_disk_gb")
+            if "ceph_disk_gb" in normalized and "ceph_disk_gib" not in normalized:
+                normalized["ceph_disk_gib"] = normalized.pop("ceph_disk_gb")
+        elif action == "propose_custom_topology":
+            if "nodes" in normalized and "node_count" not in normalized:
+                normalized["node_count"] = normalized.pop("nodes")
+            if "node_memory_mb" in normalized and "node_ram_gb" not in normalized:
+                mem_mb = normalized.pop("node_memory_mb")
+                if isinstance(mem_mb, int) and not isinstance(mem_mb, bool):
+                    normalized["node_ram_gb"] = max(1, mem_mb // 1024)
+                else:
+                    normalized["node_ram_gb"] = mem_mb
+            if "root_disk_gib" in normalized and "root_disk_gb" not in normalized:
+                normalized["root_disk_gb"] = normalized.pop("root_disk_gib")
+            if "ceph_disk_gib" in normalized and "ceph_disk_gb" not in normalized:
+                normalized["ceph_disk_gb"] = normalized.pop("ceph_disk_gib")
+        return normalized
+
     def _handle_pending_confirmation(self, user_message: str) -> str | None:
-        """Handle approval replies before allowing the model to see the next turn."""
+        """Handle approval, cancellation, questions, or conversational revisions on a pending plan."""
         pending = self.approval_manager.pending
         if pending is None:
             return None
 
-        decision = classify_confirmation(user_message)
+        decision = classify_pending_plan_input(user_message)
         if decision == "reject":
             cancelled = self.approval_manager.cancel()
             action = cancelled.action if cancelled else pending.action
             self.ai_engine.cancel_pending_tool_call(action, "User rejected the pending plan")
             return f"Cancelled the pending {action.replace('_', ' ')} plan. Nothing was changed."
+
+        if decision == "question":
+            rendered_plan = self._format_plan_for_confirmation(pending)
+            answer = self.ai_engine.answer_pending_plan_question(rendered_plan, user_message)
+            prefix = f"{answer}\n\n" if answer else ""
+            return f"__CONFIRM__:{prefix}{rendered_plan}"
+
+        if decision == "revise":
+            cancelled = self.approval_manager.cancel()
+            prev_action = cancelled.action if cancelled else pending.action
+            prev_params = cancelled.parameters if cancelled else pending.parameters
+            self.ai_engine.cancel_pending_tool_call(
+                prev_action,
+                "User requested a plan revision before approval",
+            )
+            self._refresh_ai_environment_context()
+            revision_prompt = (
+                f"Revise the previous unapproved {prev_action} plan "
+                f"(previous parameters: {json.dumps(prev_params, sort_keys=True)}). "
+                f"User requested change: {user_message}"
+            )
+            ai_response = self.ai_engine.chat(revision_prompt)
+            return self._run_agent_loop(user_message, ai_response)
 
         if decision != "approve":
             return (
@@ -428,7 +513,7 @@ class LabOrchestrator:
         with self._infrastructure_lock():
             current_validation = self._revalidate_approved_plan(approved)
             if not current_validation.valid:
-                reason = self._format_plan_validation_failure(current_validation.errors)
+                reason = self._format_plan_validation_failure(current_validation.errors, approved)
                 self.ai_engine.cancel_pending_tool_call(approved.action, reason)
                 return (
                     "The host changed or could not be verified after this plan was prepared, "
@@ -517,6 +602,14 @@ class LabOrchestrator:
             workspace = str(resolved.get("workspace", ""))
             environment = self._workspace_snapshot(workspace, target_nodes=0)
             self._bind_state_guards(resolved, environment)
+        elif action == "manage_dr_demo" and resolved.get("action") == "deploy":
+            state = self._collect_host_state(force=True)
+            capacity = self._capacity_snapshot(state)
+            resolved, topology = self._resolve_dr_demo_plan(resolved, capacity)
+        elif action == "manage_cluster_manager" and resolved.get("action") == "deploy":
+            state = self._collect_host_state(force=True)
+            capacity = self._capacity_snapshot(state)
+            topology = self._resolve_cluster_manager_topology()
 
         summary = self._compose_user_facing_response(message, reasoning)
         if not summary:
@@ -589,11 +682,94 @@ class LabOrchestrator:
             **{
                 **recommendation.topology.model_dump(),
                 "network_mode": resolved["network_mode"],
+                "uplink_cidr": resolved.get("uplink_cidr"),
                 "ovn_underlay_cidr": resolved.get("ovn_underlay_cidr"),
                 "ceph_network_cidr": resolved.get("ceph_network_cidr"),
             }
         )
         return resolved, topology
+
+    def _resolve_cluster_manager_topology(self) -> TopologySpec | None:
+        """Return delta resources for Cluster Manager if its VM does not yet exist."""
+        vm_exists = bool(
+            self._run_host_cmd("lxc --project default info local:lab-cluster-manager 2>/dev/null")
+        )
+        if vm_exists:
+            return None
+        return TopologySpec(
+            nodes=1,
+            node_cpu=6,
+            node_memory_mb=12 * 1024,
+            root_disk_gib=70,
+            ceph_disk_gib=10,
+            ceph_disks_per_node=1,
+        )
+
+    def _resolve_dr_demo_plan(
+        self,
+        parameters: dict[str, Any],
+        capacity: CapacitySnapshot,
+    ) -> tuple[dict[str, Any], TopologySpec | None]:
+        """Resolve per-node sizing and resource delta for the 2-site DR demo."""
+        resolved = dict(parameters)
+        with_cm = bool(resolved.get("with_cluster_manager", False))
+        missing_sites = 0
+        for ws in ("sitea_microcloud", "siteb_microcloud"):
+            if not (
+                self.cluster_verifier.workspace_exists(ws)
+                and (self.cluster_verifier.workspace_resource_count(ws) or 0) > 0
+            ):
+                missing_sites += 1
+
+        cm_needed = with_cm and self._resolve_cluster_manager_topology() is not None
+        total_new_nodes = missing_sites * 3
+        if total_new_nodes == 0:
+            resolved["storage_pool"] = capacity.storage_pool
+            return resolved, (self._resolve_cluster_manager_topology() if cm_needed else None)
+
+        effective_capacity = capacity
+        if cm_needed:
+            effective_capacity = capacity.model_copy(
+                update={
+                    "cpu_available": max(capacity.cpu_available - 6, 0),
+                    "ram_available_mb": max(capacity.ram_available_mb - 12 * 1024, 0),
+                    "storage_available_gib": max(capacity.storage_available_gib - 80, 0),
+                }
+            )
+        sizing = self.sizing_advisor.host_aware_size(
+            host_state={
+                "cpu_cores": effective_capacity.cpu_available,
+                "ram_total_mb": effective_capacity.ram_available_mb,
+                "storage_available_gib": effective_capacity.storage_available_gib,
+            },
+            nodes=total_new_nodes,
+            profile="conservative",
+            residual_capacity=True,
+        )
+        per_node = sizing.topology
+        resolved.update(
+            {
+                "node_cpu": per_node.node_cpu,
+                "node_memory_mb": per_node.node_memory_mb,
+                "root_disk_gib": per_node.root_disk_gib,
+                "ceph_disk_gib": per_node.ceph_disk_gib,
+                "storage_pool": capacity.storage_pool,
+            }
+        )
+        if cm_needed:
+            # Represent combined budget check accurately against original capacity.
+            extra_cpu_per_node = (6 + total_new_nodes - 1) // total_new_nodes
+            extra_ram_per_node = ((12 * 1024) + total_new_nodes - 1) // total_new_nodes
+            extra_root_per_node = (80 + total_new_nodes - 1) // total_new_nodes
+            combined = per_node.model_copy(
+                update={
+                    "node_cpu": per_node.node_cpu + extra_cpu_per_node,
+                    "node_memory_mb": per_node.node_memory_mb + extra_ram_per_node,
+                    "root_disk_gib": per_node.root_disk_gib + extra_root_per_node,
+                }
+            )
+            return resolved, combined
+        return resolved, per_node
 
     def _size_topology(
         self,
@@ -667,6 +843,15 @@ class LabOrchestrator:
         mode = str(resolved.get("network_mode", STANDARD_NETWORK_MODE)).strip().lower()
         resolved["network_mode"] = mode
 
+        occupied = self._occupied_ipv4_networks()
+        supplied_uplink = str(resolved.get("uplink_cidr", "") or "").strip()
+        if supplied_uplink:
+            uplink_network = self._validate_plane_cidr(supplied_uplink, 200 - 9, "uplink_cidr")
+            self._reject_network_overlap(uplink_network, occupied, "OVN uplink")
+        else:
+            uplink_network = self._select_uplink_cidr(workspace, occupied)
+        resolved["uplink_cidr"] = str(uplink_network)
+
         supplied_ovn = str(resolved.get("ovn_underlay_cidr", "") or "").strip()
         supplied_ceph = str(resolved.get("ceph_network_cidr", "") or "").strip()
         if mode == STANDARD_NETWORK_MODE:
@@ -680,10 +865,10 @@ class LabOrchestrator:
         if mode != SEGREGATED_NETWORK_MODE:
             raise ValueError("network_mode must be standard-2nic or fully-segregated-4nic")
 
-        occupied = self._occupied_ipv4_networks()
-        # The playbook selects one of these for the logical OVN tenant network.
+        # Reserve the per-lab uplink subnet as well as legacy tenant fallbacks.
         reserved = [
             *occupied,
+            uplink_network,
             ipaddress.IPv4Network("192.168.250.0/24"),
             ipaddress.IPv4Network("10.250.1.0/24"),
         ]
@@ -718,17 +903,39 @@ class LabOrchestrator:
         resolved["ovn_underlay_cidr"] = str(ovn_network)
         resolved["ceph_network_cidr"] = str(ceph_network)
 
+    @staticmethod
+    def _select_uplink_cidr(
+        workspace: str,
+        occupied: list[ipaddress.IPv4Network],
+    ) -> ipaddress.IPv4Network:
+        """Select a deterministic, collision-free /24 from 172.30.0.0/16 for OVN NAT uplink."""
+        seed = int(hashlib.sha256(workspace.encode("utf-8")).hexdigest()[:2], 16)
+        for offset in range(256):
+            slot = (seed + offset) % 256
+            candidate = ipaddress.IPv4Network(f"172.30.{slot}.0/24")
+            if not any(candidate.overlaps(existing) for existing in occupied):
+                return candidate
+        raise ValueError("No free /24 subnet available in the 172.30.0.0/16 OVN uplink pool")
+
     def _occupied_ipv4_networks(self) -> list[ipaddress.IPv4Network]:
-        """Return host routes and assistant-managed plane CIDRs."""
+        """Return host routes and assistant-managed plane CIDRs in one fast probe."""
         output = self._run_host_cmd(
             """{
                 ip -o -4 route show table all 2>/dev/null |
                     awk '$1 != "default" {for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\\./ && $i ~ /\\//) {print $i; break}}'
-                while IFS= read -r network; do
-                    [ -z "$network" ] && continue
-                    lxc network get "$network" ipv4.address 2>/dev/null || true
-                    lxc network get "$network" user.canonical-ai-lab-assistant.cidr 2>/dev/null || true
-                done < <(lxc network list --format csv 2>/dev/null | awk -F',' 'NF {print $1}')
+                lxc network list --all-projects --format json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    for net in json.load(sys.stdin):
+        cfg = net.get("config") or {}
+        for k in ("ipv4.address", "ipv4.routes", "user.canonical-ai-lab-assistant.cidr", "user.lab-automation.cidr"):
+            for part in str(cfg.get(k, "")).split(","):
+                part = part.strip()
+                if part and part != "none":
+                    print(part)
+except Exception:
+    pass
+'
             }""",
             timeout=20,
         )
@@ -865,6 +1072,7 @@ class LabOrchestrator:
             )
 
         network_mode = spec.get("network_mode", STANDARD_NETWORK_MODE)
+        uplink_cidr = spec.get("uplink_cidr") or None
         ovn_underlay_cidr = spec.get("ovn_underlay_cidr") or None
         ceph_network_cidr = spec.get("ceph_network_cidr") or None
         if network_mode == SEGREGATED_NETWORK_MODE:
@@ -888,6 +1096,7 @@ class LabOrchestrator:
             ceph_disks_per_node=spec["ceph_disks_per_node"],
             local_disk_gib=spec["local_disk_gib"],
             network_mode=network_mode,
+            uplink_cidr=uplink_cidr,
             ovn_underlay_cidr=ovn_underlay_cidr,
             ceph_network_cidr=ceph_network_cidr,
         )
@@ -1025,6 +1234,17 @@ class LabOrchestrator:
                             "after this plan was prepared.",
                         ),
                     )
+            occupied_now = self._occupied_ipv4_networks()
+            if plan.topology.uplink_cidr:
+                try:
+                    uplink_net = ipaddress.ip_network(plan.topology.uplink_cidr, strict=True)
+                    assert isinstance(uplink_net, ipaddress.IPv4Network)
+                    self._reject_network_overlap(uplink_net, occupied_now, "OVN uplink")
+                except ValueError as exc:
+                    return PlanValidation(
+                        valid=False,
+                        errors=(f"OVN uplink subnet availability changed after approval: {exc}",),
+                    )
             if plan.topology.network_mode == SEGREGATED_NETWORK_MODE:
                 try:
                     ovn_network = self._validate_plane_cidr(
@@ -1038,10 +1258,14 @@ class LabOrchestrator:
                         "ceph_network_cidr",
                     )
                     occupied = [
-                        *self._occupied_ipv4_networks(),
+                        *occupied_now,
                         ipaddress.IPv4Network("192.168.250.0/24"),
                         ipaddress.IPv4Network("10.250.1.0/24"),
                     ]
+                    if plan.topology.uplink_cidr:
+                        occupied.append(
+                            ipaddress.IPv4Network(plan.topology.uplink_cidr, strict=True)  # type: ignore[arg-type]
+                        )
                     self._reject_network_overlap(ovn_network, occupied, "OVN underlay")
                     self._reject_network_overlap(ceph_network, occupied, "Ceph")
                 except ValueError as exc:
@@ -1171,6 +1395,7 @@ class LabOrchestrator:
             lines.append(topology.resource_summary(node_label))
             lines.append(
                 f"Network layout: {topology.network_mode}"
+                + (f" / OVN uplink {topology.uplink_cidr}" if topology.uplink_cidr else "")
                 + (
                     f" / OVN underlay {topology.ovn_underlay_cidr}"
                     f" / Ceph {topology.ceph_network_cidr}"
@@ -1212,12 +1437,71 @@ class LabOrchestrator:
         lines.extend(["", confirmation])
         return "\n".join(lines)
 
-    @staticmethod
-    def _format_plan_validation_failure(errors: tuple[str, ...]) -> str:
+    def _build_capacity_recovery_hints(self, plan: ExecutionPlan | None) -> list[str]:
+        """Compute deterministic fallback options when a plan exceeds current budgets."""
+        if plan is None or plan.capacity is None:
+            return []
+        capacity = plan.capacity
+        hints: list[str] = []
+
+        if (
+            capacity.allocations_complete
+            and capacity.cpu_available >= 6
+            and capacity.ram_available_mb >= 3 * 4096
+            and capacity.storage_available_gib >= 3 * 30
+        ):
+            try:
+                feasible = self.sizing_advisor.host_aware_size(
+                    {
+                        "cpu_cores": capacity.cpu_available,
+                        "ram_total_mb": capacity.ram_available_mb,
+                        "storage_available_gib": capacity.storage_available_gib,
+                    },
+                    nodes=3,
+                    profile="balanced",
+                    residual_capacity=True,
+                )
+                if feasible.fits_host():
+                    t = feasible.topology
+                    hints.append(
+                        "Largest 3-node cluster that fits right now without stopping anything: "
+                        f"nodes=3, node_cpu={t.node_cpu}, node_memory_mb={t.node_memory_mb} "
+                        f"({t.node_memory_mb / 1024:g} GiB), root_disk_gib={t.root_disk_gib}, "
+                        f"ceph_disk_gib={t.ceph_disk_gib}."
+                    )
+            except ValueError:
+                pass
+
+        cached_envs = (self._host_state_cache or {}).get("environments") or []
+        stoppable = [
+            env
+            for env in cached_envs
+            if isinstance(env, dict) and int(env.get("active_nodes", 0) or 0) > 0
+        ]
+        for env in stoppable[:3]:
+            name = str(env.get("name", "")).replace("-", "_")
+            hints.append(
+                f"Active environment '{name}' can be stopped temporarily via "
+                f"manage_environment_power(workspace='{name}', action='stop') to free "
+                f"~{env.get('total_cpu', 0)} vCPU and ~{env.get('total_ram_gb', 0):g} GiB RAM."
+            )
+        return hints
+
+    def _format_plan_validation_failure(
+        self,
+        errors: tuple[str, ...],
+        plan: ExecutionPlan | None = None,
+    ) -> str:
         details = "\n".join(f"- {error}" for error in errors)
+        hints = self._build_capacity_recovery_hints(plan)
+        hint_block = ""
+        if hints:
+            hint_lines = "\n".join(f"- {item}" for item in hints)
+            hint_block = f"\nDeterministic recovery options:\n{hint_lines}\n"
         return (
             "Error: the proposed plan was rejected by deterministic validation:\n"
             f"{details}\n"
+            f"{hint_block}"
             "Revise the parameters to satisfy these exact limits and call the same tool "
             "immediately. Do not ask for informal confirmation; the orchestrator will "
             "display and approve the corrected exact plan."
@@ -1364,6 +1648,29 @@ class LabOrchestrator:
 
         # Ordered from most specific to least so that, for example, "add nodes"
         # is not swallowed by the broader scale rule.
+        if any(
+            keyword in text
+            for keyword in ("preflight", "pre-flight", "readiness", "ready to deploy")
+        ):
+            return "run_preflight_check"
+        if any(
+            keyword in text
+            for keyword in ("dr demo", "disaster recovery", "2-site", "two-site", "failover demo")
+        ):
+            return "manage_dr_demo"
+        if "cluster manager" in text:
+            return "manage_cluster_manager"
+        if any(
+            keyword in text for keyword in ("package cache", "snap cache", "apt cache", "warm cache")
+        ):
+            return "manage_package_cache"
+        if any(
+            keyword in text for keyword in ("stop ", "start ", "power off", "power on")
+        ) and any(
+            keyword in text
+            for keyword in ("lab", "environment", "cluster", "microcloud", "all", "_microcloud")
+        ):
+            return "manage_environment_power"
         if any(
             keyword in text
             for keyword in ("add node", "add nodes", "join node", "join nodes", "expand cluster")
@@ -1817,6 +2124,18 @@ class LabOrchestrator:
             "consumed_ram_mb": consumed_ram_mb,
             "consumed_ram_gb": consumed_ram_gb,
             "allocations_complete": allocations_complete,
+            "cluster_manager_status": (
+                self._run_host_cmd(
+                    "lxc --project default list local:^lab-cluster-manager$ -c s -f csv 2>/dev/null"
+                )
+                or "not installed"
+            ),
+            "pkg_cache_status": (
+                self._run_host_cmd(
+                    "lxc --project default list local:^lab-pkg-cache$ -c s -f csv 2>/dev/null"
+                )
+                or "not enabled"
+            ),
             **stopped_allocations,
         }
 
@@ -2050,18 +2369,23 @@ class LabOrchestrator:
         consumed_cpu = state.get("consumed_cpu", 0)
         consumed_ram_mb = state.get("consumed_ram_mb", 0)
         strict = self._capacity_snapshot(state)
+        versions = load_versions(self.config.versions_file)
 
         envs = state.get("environments", [])
         if envs:
             env_lines = "\n".join(
                 f"    - {e['name']}: {e['nodes']} nodes "
-                f"(~{e['total_cpu']} vCPU / {e['total_ram_gb']} GB)"
+                f"({e.get('active_nodes', e['nodes'])} running, {e.get('stopped_nodes', 0)} stopped; "
+                f"~{e['total_cpu']} vCPU / {e['total_ram_gb']} GB)"
                 for e in envs
             )
         else:
             env_lines = "    (none)"
 
         return (
+            f"  Product tracks: MicroCloud {versions['MICROCLOUD_CHANNEL']}, "
+            f"LXD {versions['LXD_CHANNEL']}, MicroCeph {versions['MICROCEPH_CHANNEL']}, "
+            f"MicroOVN {versions['MICROOVN_CHANNEL']} (image {versions['UBUNTU_IMAGE']})\n"
             f"  Host capacity : {cpu} logical CPUs | {ram_total_gb} GB RAM total "
             f"({ram_avail_gb} GB available) | {free_storage} GiB free in pool '{pool}'\n"
             f"  LXD version   : {state.get('lxd_version', 'unknown')}\n"
@@ -2074,6 +2398,8 @@ class LabOrchestrator:
             f"(complete: {state.get('stopped_allocations_complete', True)}). "
             "Recheck capacity before restarting them.\n"
             f"  Active allocation inventory complete: {strict.allocations_complete}\n"
+            f"  Shared demo services: Cluster Manager={state.get('cluster_manager_status', 'not installed')}, "
+            f"APT cache={state.get('pkg_cache_status', 'not enabled')}\n"
             "  Lab environments (including stopped members):\n"
             f"{env_lines}\n"
             f"  New lab budget: {strict.cpu_available} vCPU "
@@ -2102,6 +2428,7 @@ class LabOrchestrator:
             "local_disk_gib",
             "storage_pool",
             "network_mode",
+            "uplink_cidr",
             "ovn_underlay_cidr",
             "ceph_network_cidr",
             "resource_namespace",
@@ -2133,6 +2460,19 @@ class LabOrchestrator:
             "expected_target_nodes",
         },
         "verify_cluster_health": {"workspace"},
+        "run_preflight_check": {"skip_network"},
+        "manage_environment_power": {"workspace", "action"},
+        "manage_dr_demo": {
+            "action",
+            "with_cluster_manager",
+            "node_cpu",
+            "node_memory_mb",
+            "root_disk_gib",
+            "ceph_disk_gib",
+            "storage_pool",
+        },
+        "manage_cluster_manager": {"action", "workspace"},
+        "manage_package_cache": {"action"},
     }
 
     def _execute_action(self, action: str, parameters: dict[str, Any]) -> str:
@@ -2147,6 +2487,11 @@ class LabOrchestrator:
                 "scale_environment": self.config.scale_microcloud_script,
                 "add_cluster_node": self.config.add_cluster_node_script,
                 "verify_cluster_health": self.config.verify_cluster_health_script,
+                "run_preflight_check": self.config.preflight_script,
+                "manage_environment_power": self.config.power_management_script,
+                "manage_dr_demo": self.config.dr_demo_script,
+                "manage_cluster_manager": self.config.cluster_manager_script,
+                "manage_package_cache": self.config.pkg_cache_script,
             }
 
             script_path = script_map.get(action)
@@ -2158,18 +2503,18 @@ class LabOrchestrator:
             for key, value in parameters.items():
                 if value is None or key not in accepted:
                     continue
+                if isinstance(value, bool):
+                    value = "true" if value else "false"
                 # Guard: model sometimes passes full workspace name as user_prefix.
                 # deploy_microcloud.sh appends _microcloud itself, so strip it.
                 if key == "user_prefix" and isinstance(value, str):
                     value = value.removesuffix("_microcloud")
                 cmd.append(f"--{key.replace('_', '-')}={value}")
 
-            if action in (
-                "deploy_microcloud",
-                "delete_environment",
-                "scale_environment",
-                "add_cluster_node",
-            ):
+            if action_is_mutating(action, parameters) and action not in {
+                "prep_host",
+                "install_inference_snap",
+            }:
                 cmd.append("--auto-approve")
 
             logger.info(f"Running: {' '.join(cmd)}")
@@ -2179,6 +2524,11 @@ class LabOrchestrator:
                 "scale_environment",
                 "add_cluster_node",
                 "verify_cluster_health",
+                "run_preflight_check",
+                "manage_environment_power",
+                "manage_dr_demo",
+                "manage_cluster_manager",
+                "manage_package_cache",
             )
             output_lines: list[str] = []
             status_label = {
@@ -2187,6 +2537,11 @@ class LabOrchestrator:
                 "scale_environment": "Scaling",
                 "add_cluster_node": "Node Addition",
                 "verify_cluster_health": "Health Check",
+                "run_preflight_check": "Preflight Check",
+                "manage_environment_power": "Power Control",
+                "manage_dr_demo": "2-Site DR Demo",
+                "manage_cluster_manager": "Cluster Manager",
+                "manage_package_cache": "Download Cache",
             }.get(action, "Operation")
 
             if capture_only:

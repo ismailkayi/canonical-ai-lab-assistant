@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "canonical-ai-lab-assistant"
-version = "0.1.0"
+dynamic = ["version"]
 description = "MicroCloud-first AI assistant for Canonical lab automation"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "GPL-3.0-or-later"}
+license = "GPL-3.0-or-later"
 authors = [
     {name = "Ismail Kayi", email = "ismail.kayi@canonical.com"}
 ]
@@ -40,6 +40,9 @@ lab-ai = "lab_ai_assistant.cli:app"
 [tool.setuptools]
 packages = ["lab_ai_assistant"]
 package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}
 
 [tool.black]
 line-length = 100

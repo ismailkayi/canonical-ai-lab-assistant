@@ -109,3 +109,20 @@ def test_shell_explicit_disk_size_is_checked_against_dataset(sizing_cli) -> None
 
     assert result.exit_code == 1
     assert "below the requested 100 GiB" in result.output
+
+
+def test_cli_version_reports_single_source_and_full_tracks(config, monkeypatch) -> None:
+    from lab_ai_assistant import __version__
+
+    monkeypatch.setattr(cli, "get_config", lambda: config)
+    runner = CliRunner()
+
+    basic = runner.invoke(cli.app, ["version"])
+    assert basic.exit_code == 0
+    assert f"v{__version__}" in basic.stdout
+
+    full = runner.invoke(cli.app, ["version", "--full"])
+    assert full.exit_code == 0
+    assert "MicroCloud track : 3/stable" in full.stdout
+    assert "Default AI snap  : qwen3-5" in full.stdout
+

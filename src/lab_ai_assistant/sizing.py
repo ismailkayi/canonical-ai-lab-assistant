@@ -17,25 +17,40 @@ from lab_ai_assistant.scenarios import (
 # ---------------------------------------------------------------------------
 
 _WORKLOAD_KEYWORDS: dict[str, SizingTier] = {
-    # Minimal / PoC
+    # Minimal / PoC / First-time exploration
     "poc": SizingTier.MINIMAL,
     "proof of concept": SizingTier.MINIMAL,
+    "first time": SizingTier.MINIMAL,
+    "quickstart": SizingTier.MINIMAL,
+    "lightweight": SizingTier.MINIMAL,
+    "sandbox": SizingTier.MINIMAL,
     "test": SizingTier.MINIMAL,
     "dev": SizingTier.MINIMAL,
     "development": SizingTier.MINIMAL,
     "minimal": SizingTier.MINIMAL,
+    # Small / Standard demo
     "small": SizingTier.SMALL,
+    "demo": SizingTier.SMALL,
+    "customer demo": SizingTier.SMALL,
+    "vmware": SizingTier.SMALL,
+    "evaluate": SizingTier.SMALL,
+    "evaluation": SizingTier.SMALL,
     "lab": SizingTier.SMALL,
-    # Medium / staging
+    # Medium / Staging / Database / Workload demos
     "staging": SizingTier.MEDIUM,
     "medium": SizingTier.MEDIUM,
+    "database": SizingTier.MEDIUM,
+    "postgres": SizingTier.MEDIUM,
+    "mysql": SizingTier.MEDIUM,
+    "kubernetes": SizingTier.MEDIUM,
     "pre-production": SizingTier.MEDIUM,
     "preprod": SizingTier.MEDIUM,
-    # Large / production
+    # Large / Heavy / HA
     "production": SizingTier.LARGE,
     "prod": SizingTier.LARGE,
     "large": SizingTier.LARGE,
     "enterprise": SizingTier.LARGE,
+    "benchmark": SizingTier.LARGE,
     "ha": SizingTier.LARGE,
     "high availability": SizingTier.LARGE,
 }
@@ -293,7 +308,7 @@ class SizingAdvisor:
             )
             usable_disk = max(storage_gib - 20, 0)
 
-        cpu = node_cpu if node_cpu is not None else max(1, min(target.cpu, usable_cpu // nodes))
+        cpu = node_cpu if node_cpu is not None else max(2, min(target.cpu, usable_cpu // nodes))
         memory = (
             node_memory_mb
             if node_memory_mb is not None
@@ -371,11 +386,29 @@ class SizingAdvisor:
                 raise ValueError(f"Unknown sizing tier: {tier}")
             return profiles[explicit]
         text = workload.lower()
-        if any(k in text for k in ("performance", "benchmark", "heavy", "large", "production")):
+        if any(
+            k in text
+            for k in ("performance", "benchmark", "heavy", "large", "production", "enterprise")
+        ):
             return "performance"
-        if any(k in text for k in ("minimal", "poc", "proof of concept", "dev", "sandbox")):
+        if any(
+            k in text
+            for k in (
+                "minimal",
+                "poc",
+                "proof of concept",
+                "dev",
+                "sandbox",
+                "first time",
+                "quickstart",
+                "lightweight",
+            )
+        ):
             return "conservative"
-        if any(k in text for k in ("medium", "staging", "preprod")):
+        if any(
+            k in text
+            for k in ("medium", "staging", "preprod", "database", "postgres", "mysql", "kubernetes")
+        ):
             return "medium"
         return "balanced"
 

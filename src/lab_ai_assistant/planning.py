@@ -17,11 +17,86 @@ MUTATING_ACTIONS = frozenset(
         "delete_environment",
         "scale_environment",
         "add_cluster_node",
+        "manage_environment_power",
+        "manage_dr_demo",
+        "manage_cluster_manager",
+        "manage_package_cache",
     }
 )
 
-AFFIRMATIVE_RESPONSES = frozenset({"yes", "y", "confirm", "proceed", "evet", "e"})
-NEGATIVE_RESPONSES = frozenset({"no", "n", "cancel", "abort", "hayır", "hayir", "iptal"})
+
+def action_is_mutating(action: str, parameters: dict[str, Any] | None = None) -> bool:
+    """Return whether a tool call modifies host or cluster state."""
+    if action not in MUTATING_ACTIONS:
+        return False
+    params = parameters or {}
+    if action in {"manage_dr_demo", "manage_cluster_manager", "manage_package_cache"}:
+        return str(params.get("action", "")).strip().lower() != "status"
+    return True
+
+AFFIRMATIVE_RESPONSES = frozenset(
+    {"yes", "y", "confirm", "proceed", "approve", "ok", "okay", "go ahead", "do it"}
+)
+NEGATIVE_RESPONSES = frozenset(
+    {"no", "n", "cancel", "abort", "decline", "nevermind", "never mind"}
+)
+
+_REVISION_KEYWORDS = (
+    "instead",
+    "change",
+    "update",
+    "modify",
+    "revise",
+    "switch",
+    "make it",
+    "use ",
+    "add ",
+    "remove ",
+    "reduce",
+    "increase",
+    "lower",
+    "raise",
+    "smaller",
+    "larger",
+    "bigger",
+    "fewer",
+    "more ",
+    "with ",
+    "without ",
+    "rename",
+    "call it",
+    "prefix",
+    "node",
+    "vcpu",
+    "cpu",
+    "ram",
+    "memory",
+    "gib",
+    "gb",
+    "disk",
+    "osd",
+    "zfs",
+    "4-nic",
+    "2-nic",
+    "segregated",
+)
+
+_QUESTION_STARTERS = (
+    "why ",
+    "what ",
+    "how ",
+    "will ",
+    "does ",
+    "do ",
+    "is ",
+    "are ",
+    "can ",
+    "could ",
+    "would ",
+    "should ",
+    "explain",
+    "tell me",
+)
 
 STANDARD_NETWORK_MODE: Literal["standard-2nic"] = "standard-2nic"
 SEGREGATED_NETWORK_MODE: Literal["fully-segregated-4nic"] = "fully-segregated-4nic"
@@ -94,6 +169,7 @@ class TopologySpec(BaseModel):
     ceph_disks_per_node: int = Field(ge=1, le=8)
     local_disk_gib: int = Field(default=0, ge=0)
     network_mode: Literal["standard-2nic", "fully-segregated-4nic"] = STANDARD_NETWORK_MODE
+    uplink_cidr: str | None = None
     ovn_underlay_cidr: str | None = None
     ceph_network_cidr: str | None = None
 
@@ -101,6 +177,14 @@ class TopologySpec(BaseModel):
     def validate_topology(self) -> "TopologySpec":
         if 0 < self.local_disk_gib < 10:
             raise ValueError("local_disk_gib must be 0 (disabled) or at least 10 GiB")
+
+        if self.uplink_cidr is not None:
+            try:
+                uplink_net = ipaddress.ip_network(self.uplink_cidr, strict=True)
+            except ValueError as exc:
+                raise ValueError(f"uplink_cidr must be a valid network CIDR: {exc}") from exc
+            if not isinstance(uplink_net, ipaddress.IPv4Network) or uplink_net.num_addresses < 256:
+                raise ValueError("uplink_cidr must be an IPv4 /24 (or larger) subnet")
 
         cidrs = (self.ovn_underlay_cidr, self.ceph_network_cidr)
         if self.network_mode == STANDARD_NETWORK_MODE:
@@ -135,6 +219,11 @@ class TopologySpec(BaseModel):
 
         if networks[0].overlaps(networks[1]):
             raise ValueError("OVN underlay and Ceph network CIDRs must not overlap")
+        if self.uplink_cidr is not None:
+            uplink_net = ipaddress.ip_network(self.uplink_cidr, strict=True)
+            assert isinstance(uplink_net, ipaddress.IPv4Network)
+            if uplink_net.overlaps(networks[0]) or uplink_net.overlaps(networks[1]):
+                raise ValueError("uplink_cidr must not overlap OVN underlay or Ceph network CIDRs")
         return self
 
     @property
@@ -215,7 +304,7 @@ class ExecutionPlan(BaseModel):
 
     @property
     def requires_confirmation(self) -> bool:
-        return self.action in MUTATING_ACTIONS
+        return action_is_mutating(self.action, self.parameters)
 
     @property
     def digest(self) -> str:
@@ -291,6 +380,24 @@ class PlanValidator:
             workspace = str(plan.parameters.get("workspace", "")).strip()
             if not workspace:
                 errors.append("A workspace name is required.")
+
+        if plan.action == "manage_dr_demo" and plan.parameters.get("action") == "deploy":
+            if plan.topology is not None and plan.capacity is not None:
+                self._validate_capacity(plan.topology, plan.capacity, errors)
+
+        if plan.action == "manage_cluster_manager" and plan.parameters.get("action") == "deploy":
+            if plan.topology is not None and plan.capacity is not None:
+                self._validate_capacity(plan.topology, plan.capacity, errors)
+
+        if plan.action == "manage_cluster_manager" and plan.parameters.get("action") == "enroll":
+            if not str(plan.parameters.get("workspace", "")).strip():
+                errors.append("A workspace name (or 'all') is required for Cluster Manager enrollment.")
+
+        if plan.action == "manage_environment_power":
+            if not str(plan.parameters.get("workspace", "")).strip():
+                errors.append("A workspace name (or 'all') is required for power management.")
+            if plan.parameters.get("action") not in {"start", "stop"}:
+                errors.append("Power action must be 'start' or 'stop'.")
 
         return PlanValidation(
             valid=not errors,
@@ -381,3 +488,44 @@ def classify_confirmation(message: str) -> Literal["approve", "reject", "other"]
     if normalized in NEGATIVE_RESPONSES:
         return "reject"
     return "other"
+
+
+def classify_pending_plan_input(
+    message: str,
+) -> Literal["approve", "reject", "revise", "question", "ambiguous"]:
+    """Classify user input received while an execution plan awaits confirmation."""
+    base = classify_confirmation(message)
+    if base in {"approve", "reject"}:
+        return base
+
+    raw = (message or "").strip()
+    normalized = " ".join(raw.lower().split())
+    if not normalized:
+        return "ambiguous"
+
+    # Question-only checks come before revision keywords when asking about effects
+    # (e.g., "will this slow down my laptop?" or "what does 4-nic do?"), unless the
+    # user asks to change the plan ("can we use 4 nodes instead?").
+    explicit_change_question = any(
+        phrase in normalized
+        for phrase in (
+            "can we ",
+            "can you ",
+            "could you ",
+            "could we ",
+            "let's ",
+            "lets ",
+            "please ",
+        )
+    ) and any(keyword in normalized for keyword in _REVISION_KEYWORDS)
+    if explicit_change_question:
+        return "revise"
+
+    is_question = "?" in raw or normalized.startswith(_QUESTION_STARTERS)
+    if is_question:
+        return "question"
+
+    if any(keyword in normalized for keyword in _REVISION_KEYWORDS):
+        return "revise"
+
+    return "ambiguous"

@@ -1,23 +1,60 @@
 #!/usr/bin/env bash
-# Inference snap tanı aracı - Tüm olası sorunları kontrol eder
+# Inference Snap Diagnostic Tool — inspects snap installation, service status,
+# OpenAI-compatible entrypoint discovery, model availability, and Python client health.
 
 set -u
 
 INFERENCE_HOST_IS_SET=false
 INFERENCE_MODEL_IS_SET=false
+INFERENCE_ENGINE_IS_SET=false
 if [[ -n "${INFERENCE_HOST+x}" ]]; then
     INFERENCE_HOST_IS_SET=true
 fi
 if [[ -n "${INFERENCE_MODEL+x}" ]]; then
     INFERENCE_MODEL_IS_SET=true
 fi
+if [[ -n "${INFERENCE_ENGINE+x}" ]]; then
+    INFERENCE_ENGINE_IS_SET=true
+fi
 
-INFERENCE_HOST="${INFERENCE_HOST:-http://127.0.0.1:8336}"
-INFERENCE_MODEL="${INFERENCE_MODEL:-gemma4}"
-INFERENCE_ENGINE="${INFERENCE_ENGINE:-gemma4}"
+INFERENCE_ENGINE="${INFERENCE_ENGINE:-qwen3-5}"
+INFERENCE_MODEL="${INFERENCE_MODEL:-auto}"
 COLORS_ENABLED=true
 
-# Color functions
+default_port_for_engine() {
+    case "$1" in
+        deepseek-r1) echo 8324 ;;
+        qwen-vl) echo 8326 ;;
+        gemma3) echo 8328 ;;
+        nemotron-3-nano) echo 8330 ;;
+        nemotron-3-super) echo 8332 ;;
+        nemotron-3-nano-omni) echo 8334 ;;
+        gemma4) echo 8336 ;;
+        qwen3) echo 8338 ;;
+        qwen3-coder) echo 8340 ;;
+        qwen3-6) echo 8342 ;;
+        smollm2) echo 8344 ;;
+        nemotron-3-5-lightning) echo 8346 ;;
+        qwen3-5) echo 8352 ;;
+        glm-4-7-flash) echo 8354 ;;
+        qwen3-8) echo 8356 ;;
+        phi4) echo 8360 ;;
+        mimo-v2-6) echo 8362 ;;
+        *) echo 8352 ;;
+    esac
+}
+
+if [[ "$INFERENCE_ENGINE_IS_SET" == "false" ]] && ! snap list "$INFERENCE_ENGINE" >/dev/null 2>&1; then
+    for candidate_snap in qwen3-5 qwen3 gemma4 gemma3 qwen3-6 qwen3-8 glm-4-7-flash phi4; do
+        if snap list "$candidate_snap" >/dev/null 2>&1; then
+            INFERENCE_ENGINE="$candidate_snap"
+            break
+        fi
+    done
+fi
+
+INFERENCE_HOST="${INFERENCE_HOST:-http://127.0.0.1:$(default_port_for_engine "$INFERENCE_ENGINE")}"
+
 color_green() {
     if [[ "${COLORS_ENABLED}" == "true" ]]; then
         echo -e "\033[0;32m✓\033[0m $1"
@@ -42,14 +79,6 @@ color_yellow() {
     fi
 }
 
-color_blue() {
-    if [[ "${COLORS_ENABLED}" == "true" ]]; then
-        echo -e "\033[0;34mℹ\033[0m $1"
-    else
-        echo "[INFO] $1"
-    fi
-}
-
 normalize_openai_base() {
     local raw="${1:-}"
     raw="${raw%/}"
@@ -69,27 +98,27 @@ service_root_from_openai_base() {
 }
 
 echo "============================================================"
-echo "Inference Snap Tanı Aracı"
+echo "Canonical Inference Snap Diagnostic Tool"
 echo "============================================================"
 echo ""
-echo "Configured INFERENCE_HOST: $INFERENCE_HOST"
+echo "Selected INFERENCE_ENGINE : $INFERENCE_ENGINE"
+echo "Configured INFERENCE_HOST : $INFERENCE_HOST"
 echo "Configured INFERENCE_MODEL: $INFERENCE_MODEL"
-echo "Configured INFERENCE_ENGINE: $INFERENCE_ENGINE"
 echo ""
 
-# Test 1: Snap yüklü mü?
-echo "--- TEST 1: Snap Kurulumu ---"
-if snap list gemma4 >/dev/null 2>&1; then
-    color_green "gemma4 snap kurulu"
-    snap info gemma4 | head -10
+# Test 1: Is the snap installed?
+echo "--- TEST 1: Snap Installation ---"
+if snap list "$INFERENCE_ENGINE" >/dev/null 2>&1; then
+    color_green "'$INFERENCE_ENGINE' snap is installed"
+    snap list "$INFERENCE_ENGINE"
 else
-    color_red "gemma4 snap bulunamadı"
-    echo "Çözüm: sudo snap install gemma4"
+    color_red "'$INFERENCE_ENGINE' snap is not installed"
+    echo "Remediation: bash scripts/install_inference_snap.sh --engine $INFERENCE_ENGINE"
     exit 1
 fi
 echo ""
 
-# Runtime discovery from snap status (same logic family as the Python client)
+# Runtime discovery from snap status (supports both entrypoints.openai.url and legacy endpoints.openai)
 EFFECTIVE_INFERENCE_HOST="$INFERENCE_HOST"
 EFFECTIVE_INFERENCE_MODEL="$INFERENCE_MODEL"
 DISCOVERED_OPENAI_ENDPOINT=""
@@ -107,8 +136,20 @@ except Exception:
     print("")
     print("")
     raise SystemExit(0)
-print(data.get("endpoints", {}).get("openai", "") or "")
-print(data.get("model", {}).get("name", "") or "")
+ep = (data.get("entrypoints") or {}).get("openai")
+url = ""
+if isinstance(ep, dict):
+    url = ep.get("url") or ""
+elif isinstance(ep, str):
+    url = ep
+if not url:
+    legacy = (data.get("endpoints") or {}).get("openai")
+    if isinstance(legacy, dict):
+        url = legacy.get("url") or ""
+    elif isinstance(legacy, str):
+        url = legacy
+print(url)
+print((data.get("model") or {}).get("name") or "")
 ' 2>/dev/null || true)"
         DISCOVERED_OPENAI_ENDPOINT="$(printf '%s\n' "$DISCOVERY_OUTPUT" | sed -n '1p')"
         DISCOVERED_MODEL="$(printf '%s\n' "$DISCOVERY_OUTPUT" | sed -n '2p')"
@@ -127,43 +168,43 @@ OPENAI_BASE="$(normalize_openai_base "$EFFECTIVE_INFERENCE_HOST")"
 SERVICE_ROOT="$(service_root_from_openai_base "$OPENAI_BASE")"
 
 echo "--- Runtime Discovery ---"
-echo "Resolved API base: $OPENAI_BASE"
+echo "Resolved API base    : $OPENAI_BASE"
 echo "Resolved service root: $SERVICE_ROOT"
-echo "Resolved model: $EFFECTIVE_INFERENCE_MODEL"
-echo "Discovery source: $DISCOVERY_SOURCE"
+echo "Resolved model       : $EFFECTIVE_INFERENCE_MODEL"
+echo "Discovery source     : $DISCOVERY_SOURCE"
 echo ""
 
-# Test 2: Snap servisleri çalışıyor mu?
-echo "--- TEST 2: Snap Servisleri ---"
-if snap services gemma4 2>/dev/null | grep -q "active"; then
-    color_green "Snap servisleri aktif"
-    snap services gemma4
+# Test 2: Snap services
+echo "--- TEST 2: Snap Services ---"
+if snap services "$INFERENCE_ENGINE" 2>/dev/null | grep -q "active"; then
+    color_green "Snap services are active"
+    snap services "$INFERENCE_ENGINE"
 else
-    color_red "Snap servisleri aktif değil"
-    echo "Çözüm: sudo snap restart gemma4"
+    color_red "Snap services are not active"
+    echo "Remediation: sudo snap restart $INFERENCE_ENGINE"
 fi
 echo ""
 
-# Test 3: Port açık mı?
-echo "--- TEST 3: Port Kontrolü ---"
-PORT="$(echo "$SERVICE_ROOT" | grep -oP ':\K[0-9]+' || echo "8336")"
+# Test 3: Listening port
+echo "--- TEST 3: Port Check ---"
+PORT="$(echo "$SERVICE_ROOT" | grep -oP ':\K[0-9]+' || default_port_for_engine "$INFERENCE_ENGINE")"
 
 if command -v ss &>/dev/null; then
     if ss -tulpn 2>/dev/null | grep -q ":$PORT"; then
-        color_green "Port $PORT dinleniyor"
+        color_green "Port $PORT is listening"
         ss -tulpn 2>/dev/null | grep ":$PORT"
     else
-        color_red "Port $PORT dinlenmiyor"
+        color_red "Port $PORT is not listening"
     fi
 elif command -v netstat &>/dev/null; then
     if netstat -tulpn 2>/dev/null | grep -q ":$PORT"; then
-        color_green "Port $PORT dinleniyor"
+        color_green "Port $PORT is listening"
         netstat -tulpn 2>/dev/null | grep ":$PORT"
     else
-        color_red "Port $PORT dinlenmiyor"
+        color_red "Port $PORT is not listening"
     fi
 else
-    color_yellow "ss/netstat bulunamadı, port kontrolü atlanıyor"
+    color_yellow "Neither ss nor netstat found; skipping port check"
 fi
 echo ""
 
@@ -185,65 +226,63 @@ do
 done
 
 if [[ "$HEALTH_RESPONSE" == "200" ]]; then
-    color_green "Health endpoint yanıt veriyor (HTTP 200)"
+    color_green "Health endpoint responded (HTTP 200)"
     echo "  Endpoint: $HEALTH_URL"
 else
-    color_red "Health endpoint yanıt vermiyor (HTTP ${HEALTH_RESPONSE:-N/A})"
-    echo "  Deneme: curl -v $SERVICE_ROOT/health"
+    color_red "Health endpoint did not respond (HTTP ${HEALTH_RESPONSE:-N/A})"
+    echo "  Try: curl -v $SERVICE_ROOT/health"
 fi
 echo ""
 
-# Test 5: Modeller
-echo "--- TEST 5: Mevcut Modeller ---"
+# Test 5: Available models
+echo "--- TEST 5: Available Models ---"
 MODELS_URL="$OPENAI_BASE/models"
 MODELS_RESPONSE="$(curl -s -o /dev/null -w "%{http_code}" "$MODELS_URL" 2>/dev/null || true)"
 if [[ "$MODELS_RESPONSE" == "200" ]]; then
-    color_green "Modeller endpoint yanıt veriyor"
+    color_green "Models endpoint responded"
     echo "  Endpoint: $MODELS_URL"
     MODELS="$(curl -s "$MODELS_URL" 2>/dev/null | jq -r '.data[]?.id, .models[]?.name, .models[]?.model' 2>/dev/null | sed '/^null$/d' | head -10)"
     if [[ -z "$MODELS" ]]; then
-        color_yellow "Model listesi boş"
+        color_yellow "Model list is empty"
     else
-        echo "  Mevcut modeller:"
+        echo "  Loaded models:"
         echo "$MODELS" | sed 's/^/    - /'
-        
-        # Konfigüre edilen model var mı?
-        if echo "$MODELS" | grep -q "$EFFECTIVE_INFERENCE_MODEL"; then
-            color_green "Konfigüre edilen model bulundu: $EFFECTIVE_INFERENCE_MODEL"
-        elif echo "$MODELS" | grep -q "gemma4"; then
-            MODEL_NAME=$(echo "$MODELS" | grep "gemma4" | head -1)
-            color_yellow "Konfigüre edilen model '$EFFECTIVE_INFERENCE_MODEL' bulunamadı, ancak bu model var: $MODEL_NAME"
-            echo "  Çözüm: export INFERENCE_MODEL=$MODEL_NAME"
-            EFFECTIVE_INFERENCE_MODEL="$MODEL_NAME"
+        if [[ "$EFFECTIVE_INFERENCE_MODEL" == "auto" ]]; then
+            EFFECTIVE_INFERENCE_MODEL="$(echo "$MODELS" | head -n 1)"
+            color_green "Auto-selected model: $EFFECTIVE_INFERENCE_MODEL"
+        elif echo "$MODELS" | grep -Fxq "$EFFECTIVE_INFERENCE_MODEL"; then
+            color_green "Configured model found: $EFFECTIVE_INFERENCE_MODEL"
         else
-            color_yellow "Konfigüre edilen model bulunamadı"
+            FIRST_MODEL="$(echo "$MODELS" | head -n 1)"
+            color_yellow "Configured model '$EFFECTIVE_INFERENCE_MODEL' not matched; first available: $FIRST_MODEL"
+            EFFECTIVE_INFERENCE_MODEL="$FIRST_MODEL"
         fi
     fi
 else
-    color_red "Modeller endpoint yanıt vermiyor (HTTP $MODELS_RESPONSE)"
+    color_red "Models endpoint did not respond (HTTP $MODELS_RESPONSE)"
 fi
 echo ""
 
-# Test 6: Chat endpoint
-echo "--- TEST 6: Chat Endpoint ---"
+# Test 6: Chat completion probe
+echo "--- TEST 6: Chat Completions Endpoint ---"
 CHAT_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$OPENAI_BASE/chat/completions" \
     -H "Content-Type: application/json" \
     -d '{
         "model":"'"$EFFECTIVE_INFERENCE_MODEL"'",
-        "messages":[{"role":"user","content":"test"}],
+        "messages":[{"role":"user","content":"ping"}],
         "stream":false,
-        "max_tokens":10
+        "max_tokens":8
     }' 2>/dev/null | tail -1)
 
 if [[ "$CHAT_RESPONSE" == "200" ]]; then
-    color_green "Chat endpoint yanıt veriyor (HTTP 200)"
+    color_green "Chat completions endpoint responded (HTTP 200)"
 else
-    color_red "Chat endpoint yanıt vermiyor (HTTP $CHAT_RESPONSE)"
+    color_red "Chat completions endpoint failed (HTTP $CHAT_RESPONSE)"
 fi
 echo ""
 
-# Test 7: Python client test
-echo "--- TEST 7: Python Client Test ---"
+# Test 7: Python AIEngine check
+echo "--- TEST 7: Python AIEngine Check ---"
 if command -v python3 &>/dev/null; then
     PYTHON_BIN="python3"
     if [[ -x ".venv/bin/python" ]]; then
@@ -259,45 +298,37 @@ try:
     config = get_config()
     ai = AIEngine(config)
     if ai.is_available():
-        print("PASS")
+        info = ai.get_runtime_info()
+        print(f"PASS ({info['endpoint']} | model={info['model']})")
     else:
         print("FAIL")
 except Exception as e:
     print(f"ERROR: {e}")
 PYEOF
 )
-    
     case "$PYTHON_TEST" in
-        "PASS")
-            color_green "Python client test başarılı"
+        PASS*)
+            color_green "Python client check passed: $PYTHON_TEST"
             ;;
-        "FAIL")
-            color_red "Python client test başarısız"
-            echo "  Çalışmakta olan işlemi kontrol edin veya INFERENCE_HOST'u ayarlayın"
+        FAIL)
+            color_red "Python client check failed"
             ;;
         *)
-            color_yellow "Python client test: $PYTHON_TEST"
+            color_yellow "Python client check: $PYTHON_TEST"
             ;;
     esac
 else
-    color_yellow "Python3 bulunamadı, Python client test atlanıyor"
+    color_yellow "python3 not found; skipping Python client test"
 fi
 echo ""
 
-# Özet
 echo "============================================================"
-echo "Tanı Özeti"
+echo "Summary"
 echo "============================================================"
+echo "Start interactive chat:"
+echo "  ./dev.sh --chat"
 echo ""
-echo "Eğer tüm testler geçmiş ise:"
-echo "  source .venv/bin/activate && lab-ai chat"
-echo ""
-echo "Eğer hala sorun varsa:"
-echo "  export INFERENCE_HOST=$OPENAI_BASE"
-echo "  export INFERENCE_MODEL=$EFFECTIVE_INFERENCE_MODEL"
-echo "  lab-ai check"
-echo ""
-echo "Detaylı log görmek için:"
-echo "  export LOG_LEVEL=DEBUG"
-echo "  lab-ai --debug check"
+echo "Switch inference snaps at any time:"
+echo "  bash scripts/install_inference_snap.sh --engine qwen3-5 --model qwen3.5-9b"
+echo "  INFERENCE_ENGINE=qwen3-5 ./dev.sh --chat"
 echo ""
