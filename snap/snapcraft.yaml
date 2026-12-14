@@ -1,5 +1,5 @@
 name: lab-ai
-version: 1.0.0
+version: 1.1.0
 summary: Conversational AI assistant for MicroCloud 3 LTS test and demo labs
 description: |
   Deploy, inspect, scale, reconcile, and demonstrate Canonical MicroCloud 3 LTS,
