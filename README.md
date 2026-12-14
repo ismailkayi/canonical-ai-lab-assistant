@@ -79,6 +79,21 @@ instance type that supports nested virtualization. See
 Run these commands in a terminal on the Ubuntu machine, as your normal user
 (not as `root`).
 
+### Option A — Single-Package Snap Install (`lab-ai`)
+
+If you have a built `lab-ai` snap (or build it locally with `snapcraft pack`),
+Python, OpenTofu, offline Terraform providers, and Ansible are already bundled
+inside the snap:
+
+```bash
+sudo snap install --classic --dangerous ./lab-ai_*.snap
+lab-ai bootstrap --host-setup   # Prepares LXD and installs the qwen3-5 inference snap
+lab-ai doctor                   # Read-only check of tools, LXD, and inference runtime
+lab-ai chat                     # Start the conversational assistant
+```
+
+### Option B — Source Checkout (`./dev.sh`)
+
 **Step 1 — Install the basic tools and download the assistant**
 
 ```bash

@@ -124,7 +124,8 @@ fi
 # -----------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TERRAFORM_DIR="${REPO_ROOT}/terraform"
+TERRAFORM_DIR="${LAB_AI_TERRAFORM_DIR:-${REPO_ROOT}/terraform}"
+RUNTIME_DIR="$(dirname "${TERRAFORM_DIR}")"
 PLAYBOOKS_DIR="${REPO_ROOT}/playbooks"
 # shellcheck source=versions_lib.sh
 source "${SCRIPT_DIR}/versions_lib.sh"
@@ -268,7 +269,11 @@ PY
 # -----------------------------------------------------------------------
 auto_size_nodes() {
     local python_cmd="${REPO_ROOT}/.venv/bin/python"
-    [[ -x "${python_cmd}" ]] || python_cmd=python3
+    if [[ -n "${SNAP:-}" && "${REPO_ROOT}" == "${SNAP}" ]]; then
+        python_cmd="${SNAP}/bin/python3"
+    elif [[ ! -x "${python_cmd}" ]]; then
+        python_cmd=python3
+    fi
     local args=(
         -m lab_ai_assistant.cli resolve-sizing
         "--nodes=${NODES}"
@@ -283,9 +288,12 @@ auto_size_nodes() {
     [[ -z "${ROOT_DISK_GIB}" ]] || args+=("--root-disk-gib=${ROOT_DISK_GIB}")
     [[ -z "${CEPH_DISK_GIB}" ]] || args+=("--ceph-disk-gib=${CEPH_DISK_GIB}")
     [[ -z "${DATASET_SIZE_GIB}" ]] || args+=("--dataset-size-gib=${DATASET_SIZE_GIB}")
+    local module_path="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+    if [[ -n "${SNAP:-}" && "${REPO_ROOT}" == "${SNAP}" ]]; then
+        module_path="${SNAP}/lib/python3.12/site-packages:${SNAP}/usr/lib/python3/dist-packages"
+    fi
     local sizing
-    if ! sizing=$(PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" \
-        "${python_cmd}" "${args[@]}"); then
+    if ! sizing=$(PYTHONPATH="${module_path}" "${python_cmd}" "${args[@]}"); then
         log_error "Could not resolve safe sizing. Check host capacity and the assistant Python environment."
         return 1
     fi
@@ -693,7 +701,7 @@ verify_microcloud_network_planes \
 pkg_cache_stage_to_vms "${EXPECTED_INSTANCES[@]}"
 
 # --- Ansible bootstrap ---
-INVENTORY_FILE="${REPO_ROOT}/inventory_${WORKSPACE_NAME}.yaml"
+INVENTORY_FILE="${RUNTIME_DIR}/inventory_${WORKSPACE_NAME}.yaml"
 
 if [[ ! -f "${INVENTORY_FILE}" ]]; then
     log_error "Ansible inventory not found: ${INVENTORY_FILE}"

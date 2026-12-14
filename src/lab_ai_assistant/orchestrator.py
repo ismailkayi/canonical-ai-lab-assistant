@@ -23,7 +23,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from lab_ai_assistant.ai_engine import AIEngine
-from lab_ai_assistant.config import Config
+from lab_ai_assistant.config import Config, get_snap_root
 from lab_ai_assistant.doc_fetcher import DocFetcher
 from lab_ai_assistant.planning import (
     CPU_OVERCOMMIT_RATIO,
@@ -72,7 +72,7 @@ class LabOrchestrator:
         self.ai_engine.stream_callback = self.ui.stream_preview
         self.plan_validator = PlanValidator()
         self.approval_manager = ApprovalManager()
-        self.cluster_verifier = ClusterVerifier(config.repo_root / "terraform")
+        self.cluster_verifier = ClusterVerifier(config.terraform_dir)
         # Cache for host-state grounding so we don't re-shell out every turn.
         self._host_state_cache: dict[str, Any] | None = None
         self._host_state_cache_ts: float = 0.0
@@ -98,6 +98,7 @@ class LabOrchestrator:
             result = subprocess.run(
                 ["bash", str(script), *script_args.get(script, [])],
                 cwd=self.config.repo_root,
+                env=self._script_environment(),
                 # No capture_output — output goes directly to the terminal
             )
             if result.returncode != 0:
@@ -528,7 +529,7 @@ class LabOrchestrator:
     def _infrastructure_lock(self) -> Iterator[None]:
         """Serialize live revalidation and execution under the scripts' shared lock."""
         lock_root = Path(
-            os.getenv("SNAP_USER_COMMON")
+            (os.getenv("SNAP_USER_COMMON") if get_snap_root() is not None else None)
             or os.getenv("XDG_RUNTIME_DIR")
             or os.getenv("TMPDIR")
             or "/tmp"
@@ -2769,7 +2770,7 @@ except Exception:
 
             operation_started = time.monotonic()
             operation_timed_out = False
-            child_env = os.environ.copy()
+            child_env = self._script_environment()
             inherited_fds: tuple[int, ...] = ()
             if self._infrastructure_lock_fd is not None:
                 child_env["LAB_AI_TERRAFORM_LOCK_FD"] = str(self._infrastructure_lock_fd)
@@ -2882,10 +2883,21 @@ except Exception:
             text=True,
             timeout=self.config.response_timeout,
             cwd=self.config.repo_root,
+            env=self._script_environment(),
         )
         if result.returncode != 0:
             raise RuntimeError(result.stderr or result.stdout)
         return result.stdout.strip()
+
+    def _script_environment(self) -> dict[str, str]:
+        """Return the environment contract shared by all lifecycle scripts."""
+        child_env = os.environ.copy()
+        if get_snap_root() is None:
+            child_env.pop("SNAP", None)
+            child_env.pop("SNAP_USER_COMMON", None)
+        child_env["LAB_AI_TERRAFORM_DIR"] = str(self.config.terraform_dir)
+        child_env["LAB_AI_VERSIONS_FILE"] = str(self.config.versions_file)
+        return child_env
 
     def _record_deployment(self, action, parameters, result):
         record = {

@@ -10,7 +10,7 @@ set -euo pipefail
 
 DR_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DR_REPO_ROOT="$(cd "${DR_SCRIPT_DIR}/.." && pwd)"
-DR_TF_DIR="${DR_REPO_ROOT}/terraform"
+DR_TF_DIR="${LAB_AI_TERRAFORM_DIR:-${DR_REPO_ROOT}/terraform}"
 # shellcheck source=versions_lib.sh
 source "${DR_SCRIPT_DIR}/versions_lib.sh"
 load_lab_versions "${DR_REPO_ROOT}/versions.env"

@@ -78,7 +78,8 @@ fi
 # -----------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "${SCRIPT_DIR}")"
-TF_DIR="${REPO_ROOT}/terraform"
+TF_DIR="${LAB_AI_TERRAFORM_DIR:-${REPO_ROOT}/terraform}"
+RUNTIME_DIR="$(dirname "${TF_DIR}")"
 
 if [[ ! -d "${TF_DIR}" ]]; then
     log_error "Terraform directory not found: ${TF_DIR}"
@@ -227,7 +228,7 @@ destroy_single_workspace() {
         return 1
     }
 
-    local inv_file="${REPO_ROOT}/inventory_${ws}.yaml"
+    local inv_file="${RUNTIME_DIR}/inventory_${ws}.yaml"
     if [[ -f "${inv_file}" ]]; then
         log_info "Removing inventory file: ${inv_file}"
         rm -f "${inv_file}"

@@ -221,6 +221,10 @@ ensure_lxd() {
 }
 
 ensure_opentofu() {
+    if [[ -n "${SNAP:-}" && -x "${SNAP}/bin/tofu" ]]; then
+        add_skipped "OpenTofu bundled inside lab-ai snap"
+        return 0
+    fi
     if ! command -v tofu >/dev/null 2>&1; then
         log_info "Installing OpenTofu (${HOST_OPENTOFU_CHANNEL:?})..."
         sudo snap install --classic opentofu --channel="${HOST_OPENTOFU_CHANNEL}"
@@ -231,6 +235,10 @@ ensure_opentofu() {
 }
 
 ensure_ansible() {
+    if [[ -n "${SNAP:-}" && -x "${SNAP}/bin/ansible-playbook" ]]; then
+        add_skipped "Ansible & community.general bundled inside lab-ai snap"
+        return 0
+    fi
     if ! command -v ansible >/dev/null 2>&1; then
         log_info "Installing Ansible..."
         ensure_apt_updated
@@ -276,7 +284,9 @@ ensure_ssh_key() {
 
 repair_generated_artifact_ownership() {
     local artifact=""
-    local terraform_dir="${REPO_ROOT}/terraform"
+    local terraform_dir="${LAB_AI_TERRAFORM_DIR:-${REPO_ROOT}/terraform}"
+    local runtime_dir
+    runtime_dir="$(dirname "${terraform_dir}")"
     local -a artifacts=(
         "${terraform_dir}/.terraform"
         "${terraform_dir}/.terraform.lock.hcl"
@@ -287,7 +297,7 @@ repair_generated_artifact_ownership() {
     )
 
     shopt -s nullglob
-    artifacts+=("${REPO_ROOT}"/inventory_*.yaml)
+    artifacts+=("${runtime_dir}"/inventory_*.yaml)
     shopt -u nullglob
 
     for artifact in "${artifacts[@]}"; do
@@ -301,7 +311,7 @@ repair_generated_artifact_ownership() {
 }
 
 initialize_tofu() {
-    local terraform_dir="${REPO_ROOT}/terraform"
+    local terraform_dir="${LAB_AI_TERRAFORM_DIR:-${REPO_ROOT}/terraform}"
 
     if [[ -d "$terraform_dir" ]]; then
         log_info "Running OpenTofu init in terraform/..."

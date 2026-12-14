@@ -54,15 +54,16 @@ jobs:
       - name: Bash syntax & ShellCheck
         run: |
           bash -n dev.sh scripts/*.sh
-          shellcheck -x -S warning dev.sh scripts/*.sh
+          sh -n snap/local/lab-ai-launcher
+          shellcheck -x -S warning dev.sh scripts/*.sh snap/local/lab-ai-launcher
 
-      - name: Validate YAML files (Ansible playbooks & workflows)
+      - name: Validate YAML files (Ansible playbooks, snapcraft & workflows)
         run: |
           python - <<'PY'
           import glob
           import yaml
 
-          for path in sorted(glob.glob("playbooks/*.yml") + glob.glob(".github/workflows/*.yml")):
+          for path in sorted(glob.glob("playbooks/*.yml") + glob.glob(".github/workflows/*.yml") + ["snap/snapcraft.yaml"]):
               with open(path, encoding="utf-8") as fh:
                   yaml.safe_load(fh)
               print(f"YAML OK: {path}")

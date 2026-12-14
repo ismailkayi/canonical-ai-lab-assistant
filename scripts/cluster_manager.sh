@@ -280,7 +280,7 @@ cm_enroll_target() {
         return 1
     fi
     if [[ "${target}" == "all" ]]; then
-        local tf_dir="${CM_REPO_ROOT}/terraform"
+        local tf_dir="${LAB_AI_TERRAFORM_DIR:-${CM_REPO_ROOT}/terraform}"
         local ws="" count=0
         while IFS= read -r ws; do
             [[ -z "${ws}" || "${ws}" == "default" ]] && continue

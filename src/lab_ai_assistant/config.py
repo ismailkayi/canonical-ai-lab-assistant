@@ -1,10 +1,21 @@
 """Configuration management for the MicroCloud-first assistant."""
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+
+def get_snap_root() -> Path | None:
+    """Return the package root only when running inside our own snap, ignoring unrelated snaps."""
+    snap_root = os.getenv("SNAP")
+    if snap_root:
+        root = Path(snap_root)
+        if (root / "scripts").is_dir() and (root / "terraform" / "main.tf").is_file():
+            return root
+    return None
 
 INFERENCE_SNAP_PORTS: dict[str, int] = {
     "deepseek-r1": 8324,
@@ -69,6 +80,8 @@ class Config:
     dr_demo_script: Path = scripts_dir / "dr_demo.sh"
     cluster_manager_script: Path = scripts_dir / "cluster_manager.sh"
     versions_file: Path = repo_root / "versions.env"
+    terraform_assets_dir: Path = repo_root / "terraform"
+    terraform_dir: Path = repo_root / "terraform"
 
     inference_engine: str = field(default_factory=lambda: os.getenv("INFERENCE_ENGINE", "qwen3-5"))
     inference_engine_explicit: bool = field(default_factory=lambda: "INFERENCE_ENGINE" in os.environ)
@@ -88,10 +101,9 @@ class Config:
 
     state_dir: Path = field(
         default_factory=lambda: Path(
-            os.getenv(
-                "SNAP_USER_COMMON",
-                str(Path.home() / ".canonical-ai-lab-assistant"),
-            )
+            os.getenv("SNAP_USER_COMMON", str(Path.home() / ".canonical-ai-lab-assistant"))
+            if get_snap_root() is not None
+            else Path.home() / ".canonical-ai-lab-assistant"
         )
     )
     history_file: Path = field(init=False)
@@ -131,11 +143,9 @@ class Config:
 
     def __post_init__(self):
         # Resolve script root robustly for both source checkout and snap runtime.
-        snap_root = os.getenv("SNAP")
-        if snap_root:
-            snap_repo = Path(snap_root)
-            if (snap_repo / "scripts").exists():
-                self.repo_root = snap_repo
+        snap_root = get_snap_root()
+        if snap_root is not None:
+            self.repo_root = snap_root
 
         if not (self.repo_root / "scripts").exists():
             cwd_root = Path.cwd()
@@ -159,6 +169,8 @@ class Config:
         self.dr_demo_script = self.scripts_dir / "dr_demo.sh"
         self.cluster_manager_script = self.scripts_dir / "cluster_manager.sh"
         self.versions_file = self.repo_root / "versions.env"
+        self.terraform_assets_dir = self.repo_root / "terraform"
+        self.terraform_dir = self.terraform_assets_dir
 
         self.history_file = self.state_dir / "deployment_history.json"
         self.context_file = self.state_dir / "conversation_context.json"
@@ -166,6 +178,41 @@ class Config:
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        if snap_root is not None:
+            self.terraform_dir = self.state_dir / "terraform"
+            self._sync_terraform_assets()
+            user_versions = self.state_dir / "versions.env"
+            if user_versions.is_file():
+                self.versions_file = user_versions
+
+    def _sync_terraform_assets(self) -> None:
+        """Copy immutable Terraform configuration into writable snap state without touching tfstate."""
+        if not self.terraform_assets_dir.is_dir():
+            raise FileNotFoundError(
+                f"Terraform assets directory not found: {self.terraform_assets_dir}"
+            )
+
+        assets = sorted(self.terraform_assets_dir.rglob("*.tf"))
+        lock_file = self.terraform_assets_dir / ".terraform.lock.hcl"
+        if lock_file.is_file():
+            assets.append(lock_file)
+        if not assets:
+            raise FileNotFoundError(
+                f"No Terraform configuration found in {self.terraform_assets_dir}"
+            )
+
+        for source in assets:
+            relative_path = source.relative_to(self.terraform_assets_dir)
+            destination = self.terraform_dir / relative_path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_file() and destination.read_bytes() == source.read_bytes():
+                destination.chmod(0o644)
+                continue
+            temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+            shutil.copy2(source, temporary)
+            temporary.chmod(0o644)
+            temporary.replace(destination)
 
 
 def get_config() -> Config:

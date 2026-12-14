@@ -10,7 +10,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VERSION_FILE="${REPO_ROOT}/VERSION"
+SNAPCRAFT_FILE="${REPO_ROOT}/snap/snapcraft.yaml"
 SEMVER_REGEX='^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$'
+
+sync_snapcraft_version() {
+    local ver="$1"
+    if [[ -f "${SNAPCRAFT_FILE}" ]]; then
+        python3 - "${SNAPCRAFT_FILE}" "${ver}" <<'PY'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+ver = sys.argv[2]
+text = p.read_text(encoding="utf-8")
+updated, count = re.subn(r"(?m)^version:\s*.*$", f"version: {ver}", text, count=1)
+if count:
+    p.write_text(updated, encoding="utf-8")
+PY
+    fi
+}
 
 read_current_version() {
     if [[ ! -r "${VERSION_FILE}" ]]; then
@@ -45,6 +62,15 @@ check_consistency() {
         exit 1
     fi
 
+    if [[ -f "${SNAPCRAFT_FILE}" ]]; then
+        local snap_ver
+        snap_ver="$(awk -F': *' '$1=="version" {print $2; exit}' "${SNAPCRAFT_FILE}" | tr -d '[:space:]\"'"'"'')"
+        if [[ "${snap_ver}" != "${ver}" ]]; then
+            echo "[ERROR] Version mismatch: VERSION='${ver}' vs snap/snapcraft.yaml='${snap_ver}'" >&2
+            exit 1
+        fi
+    fi
+
     if [[ -n "${expected_tag}" ]]; then
         local clean_tag="${expected_tag#refs/tags/}"
         clean_tag="${clean_tag#v}"
@@ -75,6 +101,7 @@ bump_version() {
 
     local next="${major}.${minor}.${patch}"
     printf '%s\n' "${next}" > "${VERSION_FILE}"
+    sync_snapcraft_version "${next}"
     echo "[SUCCESS] Bumped version: ${cur} -> ${next}"
 }
 
@@ -105,6 +132,7 @@ case "${ACTION}" in
     set)
         validate_semver "${TARGET_VAL}"
         printf '%s\n' "${TARGET_VAL}" > "${VERSION_FILE}"
+        sync_snapcraft_version "${TARGET_VAL}"
         echo "[SUCCESS] Set version to ${TARGET_VAL}"
         ;;
     bump)  bump_version "${TARGET_VAL}" ;;

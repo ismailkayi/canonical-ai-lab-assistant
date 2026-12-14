@@ -61,3 +61,13 @@ tmp/
 terraform.tfstate*
 .terraform/
 .tfstate*
+
+# Snapcraft build artifacts
+*.snap
+*.tar.bz2
+overlay/
+parts/
+stage/
+prime/
+.snapcraft/
+.snap-test/

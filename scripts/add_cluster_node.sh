@@ -87,7 +87,8 @@ fi
 # -----------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TERRAFORM_DIR="${REPO_ROOT}/terraform"
+TERRAFORM_DIR="${LAB_AI_TERRAFORM_DIR:-${REPO_ROOT}/terraform}"
+RUNTIME_DIR="$(dirname "${TERRAFORM_DIR}")"
 PLAYBOOKS_DIR="${REPO_ROOT}/playbooks"
 # shellcheck source=versions_lib.sh
 source "${SCRIPT_DIR}/versions_lib.sh"
@@ -322,7 +323,7 @@ pkg_cache_stage_to_vms "${NEW_NODE_VMS[@]}"
 # -----------------------------------------------------------------------
 log_info "[PHASE 2] Preparing new node(s) and enrolling into MicroCloud cluster via Ansible..."
 
-INVENTORY_FILE="${REPO_ROOT}/inventory_${WORKSPACE}.yaml"
+INVENTORY_FILE="${RUNTIME_DIR}/inventory_${WORKSPACE}.yaml"
 if [[ ! -f "${INVENTORY_FILE}" ]]; then
     log_error "Ansible inventory not found: ${INVENTORY_FILE}"
     exit 1

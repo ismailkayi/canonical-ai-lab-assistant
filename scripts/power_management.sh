@@ -26,7 +26,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "${SCRIPT_DIR}")"
-TF_DIR="${REPO_ROOT}/terraform"
+TF_DIR="${LAB_AI_TERRAFORM_DIR:-${REPO_ROOT}/terraform}"
 
 for tool in tofu lxc; do
     command -v "${tool}" >/dev/null 2>&1 || { echo "[ERROR] ${tool} not found" >&2; exit 1; }

@@ -2,7 +2,7 @@
 # Common version-loader helper sourced by Canonical AI Lab Assistant scripts.
 
 load_lab_versions() {
-    local file="${1:-}"
+    local file="${LAB_AI_VERSIONS_FILE:-${1:-}}"
     local line="" key="" value="" override="" lineno=0
     local line_pattern='^([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/:@,+~-]+)$'
     local value_pattern='^[A-Za-z0-9._/:@,+~-]+$'
