@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pkg_cache.sh — Safe host-side APT, Snap, and LXD base-image cache helper
 # Sourced by deploy_microcloud.sh / add_cluster_node.sh / dr_demo.sh or run directly:
-#   pkg_cache.sh --action=warm|status|disable
+#   pkg_cache.sh --action=warm|status|disable|purge
 set -euo pipefail
 
 PKG_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -297,6 +297,9 @@ pkg_cache_auto_prepare() {
     if [[ "${PKG_CACHE_AUTO_APT:-0}" == "1" ]] || pkg_cache_installed; then
         pkg_cache_enable_apt "${net}" "${pool}" || true
     fi
+    if [[ "${PKG_CACHE_AUTO_SNAPS:-0}" == "1" ]]; then
+        pkg_cache_warm_microcloud_snaps || true
+    fi
 }
 
 pkg_cache_status() {
@@ -322,6 +325,17 @@ pkg_cache_disable() {
     pkg_log_success "APT cache container removed (guest VMs fall back to DIRECT internet automatically)."
 }
 
+pkg_cache_purge() {
+    pkg_cache_disable || return 1
+    if [[ -d "${PKG_CACHE_SNAP_DIR}" ]]; then
+        rm -rf -- "${PKG_CACHE_SNAP_DIR}"
+    fi
+    if [[ -d "${PKG_CACHE_STATE_DIR}" ]]; then
+        rm -rf -- "${PKG_CACHE_STATE_DIR}"
+    fi
+    pkg_log_success "Purged APT cache container and all cached MicroCloud snap blobs."
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     load_lab_versions "${PKG_REPO_ROOT}/versions.env"
     ACTION="status"
@@ -344,6 +358,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             ;;
         disable)
             pkg_cache_disable
+            ;;
+        purge)
+            pkg_cache_purge
             ;;
         *)
             echo "[ERROR] Unsupported cache action: ${ACTION}" >&2

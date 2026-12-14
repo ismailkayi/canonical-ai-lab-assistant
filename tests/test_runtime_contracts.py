@@ -341,3 +341,170 @@ def test_release_version_script_checks_consistency_and_tag_match() -> None:
     assert "does not match VERSION" in mismatch.stderr
 
 
+def test_terraform_image_lifecycle_and_pre_ansible_network_plane_contracts() -> None:
+    terraform = (REPO_ROOT / "terraform" / "main.tf").read_text()
+    deploy = (REPO_ROOT / "scripts" / "deploy_microcloud.sh").read_text()
+    add_node = (REPO_ROOT / "scripts" / "add_cluster_node.sh").read_text()
+    reconcile = (REPO_ROOT / "scripts" / "reconcile_microcloud.sh").read_text()
+    rebuild = (REPO_ROOT / "scripts" / "rebuild_microcloud.sh").read_text()
+    cleanup = (REPO_ROOT / "scripts" / "cleanup_microcloud.sh").read_text()
+    dr_demo = (REPO_ROOT / "scripts" / "dr_demo.sh").read_text()
+    pkg_cache = (REPO_ROOT / "scripts" / "pkg_cache.sh").read_text()
+
+    assert "ignore_changes = [image]" in terraform
+    for script in (deploy, add_node, reconcile):
+        assert "verify_network_planes.sh" in script
+        assert "verify_microcloud_network_planes" in script
+
+    assert "cleanup_microcloud.sh" in rebuild
+    assert "deploy_microcloud.sh" in rebuild
+    assert "cleanup_owned_workspace_orphans" in cleanup
+    assert 'if [[ "${WORKSPACE}" == "all" ]]; then' in cleanup
+
+    assert "PKG_CACHE_AUTO_APT" in dr_demo
+    assert "PKG_CACHE_AUTO_SNAPS" in dr_demo
+    assert "reconcile_microcloud.sh" in dr_demo
+    assert "pkg_cache_purge()" in pkg_cache
+
+
+def test_verify_network_planes_script_validates_2nic_and_4nic_modes(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    lxc = bin_dir / "lxc"
+    lxc.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *"config get"* && "$*" == *"eth0.hwaddr"* ]]; then echo "02:00:aa:bb:cc:01"; exit 0; fi\n'
+        'if [[ "$*" == *"config get"* && "$*" == *"eth1.hwaddr"* ]]; then echo "02:00:aa:bb:cc:02"; exit 0; fi\n'
+        'if [[ "$*" == *"cloud-init status --wait"* ]]; then exit 0; fi\n'
+        'if [[ "$*" == *"lxc cluster list --format json"* ]]; then echo "[]"; exit 0; fi\n'
+        'if [[ "$*" == *"python3 -c"* ]]; then\n'
+        '  if [[ "$*" == *"02:00:aa:bb:cc:01"* ]]; then echo "mgmt0"; else echo "ovn-uplink"; fi\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$*" == *"ip link show dev"* ]]; then exit 0; fi\n'
+        'if [[ "$*" == *"ip -br link show dev ovn-uplink"* ]]; then echo "ovn-uplink UP"; exit 0; fi\n'
+        'if [[ "$*" == *"ip -o addr show dev ovn-uplink"* ]]; then exit 0; fi\n'
+        'if [[ "$*" == *"ip -4 route show default"* ]]; then echo "default via 10.10.10.1 dev mgmt0"; exit 0; fi\n'
+        'if [[ "$*" == *"ip -4 -o addr show dev ovn-underlay"* ]]; then\n'
+        '  node="${4#local:}"; idx="${node##*-}"; echo "2: ovn-underlay    inet 172.28.40.$((idx + 9))/24 brd 172.28.40.255 scope global"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$*" == *"ip -4 -o addr show dev ceph-general"* ]]; then\n'
+        '  node="${4#local:}"; idx="${node##*-}"; echo "3: ceph-general    inet 172.29.40.$((idx + 9))/24 brd 172.29.40.255 scope global"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$*" == *"ip -4 route get"* ]]; then\n'
+        '  node="${4#local:}"; idx="${node##*-}"\n'
+        '  if [[ "$*" == *"172.28.40."* ]]; then echo "172.28.40.11 dev ovn-underlay src 172.28.40.$((idx + 9))"; else echo "172.29.40.11 dev ceph-general src 172.29.40.$((idx + 9))"; fi\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$*" == *"ping -I"* ]]; then exit 0; fi\n'
+        "exit 0\n"
+    )
+    lxc.chmod(0o755)
+
+    res_2nic = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "verify_network_planes.sh"),
+            "--workspace=demo_microcloud",
+            "--nodes=3",
+            "--network-mode=standard-2nic",
+        ],
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    assert res_2nic.returncode == 0, res_2nic.stderr
+    assert "IP-free OVN uplinks UP" in res_2nic.stdout
+
+    res_4nic = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "verify_network_planes.sh"),
+            "--workspace=demo_microcloud",
+            "--nodes=3",
+            "--network-mode=fully-segregated-4nic",
+            "--ovn-underlay-cidr=172.28.40.0/24",
+            "--ceph-network-cidr=172.29.40.0/24",
+        ],
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    assert res_4nic.returncode == 0, res_4nic.stderr
+    assert "4-NIC static plane addressing" in res_4nic.stdout
+
+
+def test_list_environments_reports_rich_ovn_dr_and_cluster_manager_details(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    tf_dir = tmp_path / "repo" / "terraform"
+    scripts_dir = tmp_path / "repo" / "scripts"
+    tf_dir.mkdir(parents=True)
+    scripts_dir.mkdir(parents=True)
+    script_copy = scripts_dir / "list_microcloud_environments.sh"
+    script_copy.write_text((REPO_ROOT / "scripts" / "list_microcloud_environments.sh").read_text())
+    script_copy.chmod(0o755)
+
+    tofu = bin_dir / "tofu"
+    tofu.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1 $2" == "workspace list" ]]; then printf "  default\\n* sitea_microcloud\\n"; exit 0; fi\n'
+        'if [[ "$1 $2 $3" == "output -json deployment_spec" ]]; then\n'
+        '  printf \'{"network_mode":"standard-2nic","uplink_cidr":"172.30.15.0/24","node_cpu":4,"node_memory_mb":8192,"ceph_disk_gib":50,"ceph_disks_per_node":1,"local_disk_gib":0}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    tofu.chmod(0o755)
+
+    lxc = bin_dir / "lxc"
+    lxc.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *"local:^lab-cluster-manager$"* ]]; then echo "RUNNING"; exit 0; fi\n'
+        'if [[ "$*" == *"list --format json"* ]]; then\n'
+        '  printf \'[{"name":"sitea-microcloud-node-1","status":"Running","state":{"network":{"enp5s0":{"addresses":[{"family":"inet","scope":"global","address":"10.20.30.11"}]}}}}]\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$*" == *"exec local:sitea-microcloud-node-1"* ]]; then\n'
+        '  echo "ONLINE (3/3)|2|leader (replicator)|enrolled"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    lxc.chmod(0o755)
+
+    cm_state = tmp_path / "state" / "canonical-ai-lab-assistant" / "cluster-manager"
+    cm_state.mkdir(parents=True)
+    (cm_state / "settings.env").write_text(
+        "SUBNET_PREFIX=172.31.5\nDEMO_ADMIN_USER=admin\nDEMO_ADMIN_PASSWORD=secretpass\nKEYCLOAK_ADMIN_PASSWORD=kcpass\n"
+    )
+
+    res = subprocess.run(
+        ["bash", str(script_copy)],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "SNAP_USER_COMMON": "",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "sitea_microcloud" in res.stdout
+    assert "ONLINE (3/3)" in res.stdout
+    assert "leader (replicator)" in res.stdout
+    assert "enrolled" in res.stdout
+    assert "172.30.15.224/27" in res.stdout
+    assert "https://172.31.5.220" in res.stdout
+    assert "admin / secretpass" in res.stdout
+
+

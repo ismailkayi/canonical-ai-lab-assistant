@@ -327,6 +327,11 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 
     case "${ACTION}" in
         deploy)
+            # Multi-cluster DR demo (6 VMs total): automatically enable host APT & snap cache
+            # unless explicitly disabled, so Site B reuses local blobs without re-downloading.
+            export PKG_CACHE_AUTO_APT="${PKG_CACHE_AUTO_APT:-1}"
+            export PKG_CACHE_AUTO_SNAPS="${PKG_CACHE_AUTO_SNAPS:-1}"
+
             if [[ "${WITH_CM}" == "true" ]]; then
                 dr_log_info "Ensuring Cluster Manager demo service is deployed..."
                 cm_deploy
@@ -334,7 +339,23 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             for site_prefix in "${DR_SITE_A_PREFIX}" "${DR_SITE_B_PREFIX}"; do
                 ws="${site_prefix}_microcloud"
                 if dr_workspace_has_resources "${ws}"; then
-                    dr_log_info "Site '${ws}' already exists; reusing existing cluster."
+                    node1="${ws//_/-}-node-1"
+                    if dr_demo_exec "${node1}" bash -c "lxc cluster list --format json | grep -q ONLINE" >/dev/null 2>&1; then
+                        dr_log_info "Site '${ws}' is already healthy; reusing existing cluster."
+                    else
+                        dr_log_info "Site '${ws}' exists but is incomplete or stopped; reconciling in place..."
+                        state_json="$(cd "${DR_TF_DIR}" && TF_WORKSPACE="${ws}" tofu state pull)"
+                        lineage="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["lineage"])' <<< "${state_json}")"
+                        serial="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["serial"])' <<< "${state_json}")"
+                        current_nodes="$(cd "${DR_TF_DIR}" && TF_WORKSPACE="${ws}" tofu output -json node_names 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null || echo 3)"
+                        bash "${DR_SCRIPT_DIR}/reconcile_microcloud.sh" \
+                            "--workspace=${ws}" \
+                            "--expected-state-lineage=${lineage}" \
+                            "--expected-state-serial=${serial}" \
+                            "--expected-current-nodes=${current_nodes}" \
+                            "--expected-target-nodes=${current_nodes}" \
+                            "--auto-approve"
+                    fi
                     continue
                 fi
                 deploy_args=(

@@ -952,8 +952,12 @@ USE-CASE TO TOPOLOGY PLAYBOOK (map plain-English goals to concrete designs):
   Call `run_preflight_check`.
 - Free RAM temporarily without losing a cluster:
   Call `manage_environment_power` (`action="stop"` or `"start"`).
-- Faster repeat demos on slow links:
-  Call `manage_package_cache(action="warm")`.
+- Interrupted or partially configured cluster:
+  Call `reconcile_environment` to repair/resume in place without losing VMs.
+- Shrink node count, switch 2-NIC <-> 4-NIC, or recreate a cluster cleanly:
+  Call `rebuild_environment` (destroys and redeploys in one approved plan).
+- Faster repeat demos on slow links (or reclaim cache space):
+  Call `manage_package_cache` (`action="warm"`, `"status"`, `"disable"`, or `"purge"`).
 
 CORE FACTS & PIPELINE CONSTRAINTS:
 - Product tracks come from `versions.env`: MicroCloud 3 LTS (`microcloud=3/stable`,
@@ -966,8 +970,10 @@ CORE FACTS & PIPELINE CONSTRAINTS:
 - Minimum cluster size is 3 nodes (up to 50); automatic sizing enforces at least
   2 vCPU and 4 GiB RAM per node.
 - Network mode (`standard-2nic` vs `fully-segregated-4nic`) and per-node sizing are
-  immutable after deploy. `add_cluster_node` and `scale_environment` inherit the
-  saved geometry; downscale is unsupported (requires draining OSDs/members).
+  immutable in place: `add_cluster_node` and `scale_environment` expand upward,
+  `reconcile_environment` repairs in place, and `rebuild_environment` recreates
+  when shrinking nodes or changing NIC mode/sizing. Use `delete_environment(workspace="all")`
+  when the user asks to remove all environments.
 - All LXD resources live in the `default` project with collision-checked names;
   if a prefix collides with unmanaged resources, suggest another `user_prefix`.
 

@@ -131,6 +131,8 @@ source "${SCRIPT_DIR}/versions_lib.sh"
 load_lab_versions "${REPO_ROOT}/versions.env"
 # shellcheck source=pkg_cache.sh
 source "${SCRIPT_DIR}/pkg_cache.sh"
+# shellcheck source=verify_network_planes.sh
+source "${SCRIPT_DIR}/verify_network_planes.sh"
 
 [[ ! -d "${TERRAFORM_DIR}" ]] && { log_error "terraform/ not found"; exit 1; }
 
@@ -539,6 +541,18 @@ tofu workspace new "${WORKSPACE_NAME}" >/dev/null 2>&1
 tofu workspace select "${WORKSPACE_NAME}" >/dev/null 2>&1
 
 log_info "Checking local base image cache..."
+EXISTING_ACTIVE_CLUSTERS=$(
+    tofu workspace list 2>/dev/null \
+        | sed 's/*//g' \
+        | awk '{$1=$1;print}' \
+        | grep -v '^default$' \
+        | grep -v "^${WORKSPACE_NAME}$" \
+        | grep -c . || true
+)
+if (( EXISTING_ACTIVE_CLUSTERS >= 1 )); then
+    export PKG_CACHE_AUTO_APT="${PKG_CACHE_AUTO_APT:-1}"
+    export PKG_CACHE_AUTO_SNAPS="${PKG_CACHE_AUTO_SNAPS:-1}"
+fi
 pkg_cache_auto_prepare "${TF_VAR_lxd_network_name}" "${TF_VAR_lxd_storage_pool}"
 
 log_info "Running tofu apply ..."
@@ -672,6 +686,9 @@ if ! run_tofu_apply "${APPLY_LOG}"; then
 fi
 
 log_success "LXD VMs provisioned"
+
+verify_microcloud_network_planes \
+    "${WORKSPACE_NAME}" "${NODES}" 1 "${NETWORK_MODE}" "${OVN_UNDERLAY_CIDR}" "${CEPH_NETWORK_CIDR}"
 
 pkg_cache_stage_to_vms "${EXPECTED_INSTANCES[@]}"
 

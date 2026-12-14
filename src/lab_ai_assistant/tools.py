@@ -285,8 +285,8 @@ def get_tool_definitions() -> dict[str, Any]:
             {
                 "name": "delete_environment",
                 "description": (
-                    "Destroy a deployed MicroCloud environment and clean up all associated resources. "
-                    "This runs terraform destroy to remove VMs, networks, and storage volumes."
+                    "Destroy a deployed MicroCloud environment (or 'all' environments) and "
+                    "clean up all associated VMs, networks, storage volumes, and owned orphans."
                 ),
                 "parameters": {
                     "type": "object",
@@ -294,7 +294,18 @@ def get_tool_definitions() -> dict[str, Any]:
                         "workspace": {
                             "type": "string",
                             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
-                            "description": "Name of the workspace/environment to delete (e.g. lab_microcloud)",
+                            "description": (
+                                "Workspace/environment to delete (e.g. 'lab_microcloud'), "
+                                "or 'all' to destroy all MicroCloud environments."
+                            ),
+                        },
+                        "include_cluster_manager": {
+                            "type": "boolean",
+                            "description": (
+                                "When workspace='all', also remove the shared Cluster Manager "
+                                "demo VM and bridge if installed."
+                            ),
+                            "default": False,
                         },
                     },
                     "required": ["workspace"],
@@ -303,13 +314,94 @@ def get_tool_definitions() -> dict[str, Any]:
             {
                 "name": "list_environments",
                 "description": (
-                    "List managed MicroCloud environments with node counts and running status. "
-                    "Use this before delete or scale operations when workspace name is unknown."
+                    "List managed MicroCloud environments and Cluster Manager status with "
+                    "per-node IPs, LXD Web UI URLs, OVN gateway/LB ranges, live cluster health, "
+                    "DR role, and Cluster Manager login/enrollment details."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {},
                     "required": [],
+                },
+            },
+            {
+                "name": "reconcile_environment",
+                "description": (
+                    "Resume or repair an existing MicroCloud environment in place without "
+                    "deleting VMs or data. Use when a deployment was interrupted mid-run or "
+                    "when Ansible/OVN/cluster configuration needs idempotent reconciliation."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                            "description": "Workspace/environment name to repair or resume (e.g. lab_microcloud).",
+                        },
+                    },
+                    "required": ["workspace"],
+                },
+            },
+            {
+                "name": "rebuild_environment",
+                "description": (
+                    "Cleanly destroy and recreate an existing MicroCloud environment with a "
+                    "new topology. Use when shrinking node count (downscaling), changing "
+                    "between standard-2nic and fully-segregated-4nic, resizing per-node CPU/RAM/disks, "
+                    "or resetting a test cluster from scratch under the same name."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                            "description": "Existing workspace/environment name to rebuild (e.g. lab_microcloud).",
+                        },
+                        "nodes": {
+                            "type": "integer",
+                            "minimum": 3,
+                            "maximum": 50,
+                            "default": 3,
+                        },
+                        "sizing_tier": {
+                            "type": "string",
+                            "enum": [
+                                "minimal",
+                                "small",
+                                "medium",
+                                "large",
+                                "conservative",
+                                "balanced",
+                                "performance",
+                                "custom",
+                            ],
+                        },
+                        **resource_properties,
+                        "workload_description": {
+                            "type": "string",
+                            "description": "Lab purpose used to choose intent when sizing_tier is omitted.",
+                        },
+                        "network_mode": {
+                            "type": "string",
+                            "enum": ["standard-2nic", "fully-segregated-4nic"],
+                            "default": "standard-2nic",
+                        },
+                        "uplink_cidr": {
+                            "type": "string",
+                            "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$",
+                        },
+                        "ovn_underlay_cidr": {
+                            "type": "string",
+                            "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$",
+                        },
+                        "ceph_network_cidr": {
+                            "type": "string",
+                            "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$",
+                        },
+                    },
+                    "required": ["workspace", "nodes"],
                 },
             },
             {
@@ -497,8 +589,8 @@ def get_tool_definitions() -> dict[str, Any]:
             {
                 "name": "manage_package_cache",
                 "description": (
-                    "Check, pre-warm, or disable the host-side download cache (Ubuntu VM base "
-                    "images, apt-cacher-ng proxy with 0.3s fallback, and MicroCloud 3 snaps) "
+                    "Check, pre-warm, disable, or purge the host-side download cache (Ubuntu VM "
+                    "base images, apt-cacher-ng proxy with 0.3s fallback, and MicroCloud 3 snaps) "
                     "to make test and demo deployments much faster."
                 ),
                 "parameters": {
@@ -506,8 +598,12 @@ def get_tool_definitions() -> dict[str, Any]:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["status", "warm", "disable"],
-                            "description": "status inspects cache; warm downloads images/snaps & starts APT cache; disable removes APT cache container.",
+                            "enum": ["status", "warm", "disable", "purge"],
+                            "description": (
+                                "status inspects cache; warm downloads images/snaps & starts APT "
+                                "cache; disable removes APT cache container; purge removes both "
+                                "APT cache container and cached snap blobs to reclaim disk space."
+                            ),
                         },
                     },
                     "required": ["action"],
@@ -571,7 +667,7 @@ def validate_tool_parameters(tool_name: str, parameters: dict[str, Any]) -> tupl
     if isinstance(local_disk, int) and 0 < local_disk < 10:
         return False, "Parameter 'local_disk_gib' must be 0 or >= 10"
 
-    if tool_name == "deploy_microcloud" and parameters.get("sizing_tier") == "custom":
+    if tool_name in {"deploy_microcloud", "rebuild_environment"} and parameters.get("sizing_tier") == "custom":
         required_custom = {
             "node_cpu",
             "node_memory_mb",

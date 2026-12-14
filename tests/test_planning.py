@@ -131,6 +131,67 @@ def test_delete_plan_requires_and_hashes_exact_state_identity() -> None:
     assert bound.digest != changed.digest
 
 
+def test_delete_all_and_reconcile_and_rebuild_plan_validation() -> None:
+    validator = PlanValidator()
+
+    delete_all = ExecutionPlan(
+        action="delete_environment",
+        parameters={"workspace": "all", "include_cluster_manager": True},
+        summary="Destroy all workspaces",
+    )
+    assert validator.validate(delete_all).valid
+
+    reconcile_ok = ExecutionPlan(
+        action="reconcile_environment",
+        parameters={"workspace": "demo_microcloud"},
+        summary="Repair demo_microcloud",
+        environment=EnvironmentSnapshot(
+            workspace="demo_microcloud",
+            state_lineage="lin-1",
+            state_serial=4,
+            current_nodes=3,
+            target_nodes=3,
+            storage_pool="default",
+        ),
+    )
+    assert validator.validate(reconcile_ok).valid
+
+    reconcile_mismatch = reconcile_ok.model_copy(
+        update={
+            "environment": reconcile_ok.environment.model_copy(update={"target_nodes": 4})  # type: ignore[union-attr]
+        }
+    )
+    assert not validator.validate(reconcile_mismatch).valid
+
+    rebuild_ok = ExecutionPlan(
+        action="rebuild_environment",
+        parameters={"workspace": "demo_microcloud", "nodes": 3},
+        summary="Shrink 5-node cluster back to 3 nodes",
+        topology=TopologySpec(
+            nodes=3,
+            node_cpu=2,
+            node_memory_mb=4096,
+            root_disk_gib=40,
+            ceph_disk_gib=50,
+            ceph_disks_per_node=1,
+        ),
+        capacity=CapacitySnapshot(
+            cpu_available=16,
+            ram_available_mb=24 * 1024,
+            storage_available_gib=400,
+        ),
+        environment=EnvironmentSnapshot(
+            workspace="demo_microcloud",
+            state_lineage="lin-2",
+            state_serial=9,
+            current_nodes=5,
+            target_nodes=3,
+            storage_pool="default",
+        ),
+    )
+    assert validator.validate(rebuild_ok).valid
+
+
 @pytest.mark.parametrize("message", ["yes", "y", "confirm", "proceed", "approve"])
 def test_confirmation_classification(message: str) -> None:
     assert classify_confirmation(message) == "approve"

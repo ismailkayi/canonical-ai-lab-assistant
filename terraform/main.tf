@@ -366,6 +366,10 @@ resource "lxd_instance" "microcloud_nodes" {
     memory = "${var.microcloud_node_memory_mb}MiB"
   }
 
+  lifecycle {
+    ignore_changes = [image]
+  }
+
   # eth1 — dedicated OVN uplink NIC (guest side remains IP-free)
   device {
     name = "eth1"

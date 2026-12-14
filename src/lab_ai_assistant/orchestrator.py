@@ -335,6 +335,7 @@ class LabOrchestrator:
             plan.action
             not in {
                 "deploy_microcloud",
+                "rebuild_environment",
                 "add_cluster_node",
                 "scale_environment",
                 "manage_dr_demo",
@@ -439,7 +440,7 @@ class LabOrchestrator:
         if not isinstance(parameters, dict):
             return parameters
         normalized = dict(parameters)
-        if action in {"deploy_microcloud", "get_sizing_recommendation"}:
+        if action in {"deploy_microcloud", "rebuild_environment", "get_sizing_recommendation"}:
             if "node_count" in normalized and "nodes" not in normalized:
                 normalized["nodes"] = normalized.pop("node_count")
             if "node_ram_gb" in normalized and "node_memory_mb" not in normalized:
@@ -593,6 +594,12 @@ class LabOrchestrator:
             state = self._collect_host_state(force=True)
             capacity = self._capacity_snapshot(state)
             resolved, topology = self._resolve_deployment_parameters(resolved, capacity)
+        elif action == "reconcile_environment":
+            environment = self._resolve_reconcile_plan(resolved)
+            self._bind_state_guards(resolved, environment)
+        elif action == "rebuild_environment":
+            resolved, topology, capacity, environment = self._resolve_rebuild_plan(resolved)
+            self._bind_state_guards(resolved, environment)
         elif action in {"add_cluster_node", "scale_environment"}:
             topology, environment = self._resolve_expansion_plan(action, resolved)
             state = self._collect_host_state(force=True)
@@ -600,8 +607,9 @@ class LabOrchestrator:
             self._bind_state_guards(resolved, environment)
         elif action == "delete_environment":
             workspace = str(resolved.get("workspace", ""))
-            environment = self._workspace_snapshot(workspace, target_nodes=0)
-            self._bind_state_guards(resolved, environment)
+            if workspace != "all":
+                environment = self._workspace_snapshot(workspace, target_nodes=0)
+                self._bind_state_guards(resolved, environment)
         elif action == "manage_dr_demo" and resolved.get("action") == "deploy":
             state = self._collect_host_state(force=True)
             capacity = self._capacity_snapshot(state)
@@ -643,8 +651,9 @@ class LabOrchestrator:
             if resource_count > 0:
                 raise ValueError(
                     f"Workspace '{workspace}' already contains {resource_count} managed "
-                    "resource(s). Use add/scale for a supported expansion, or delete it "
-                    "before creating a fresh deployment."
+                    "resource(s). Use reconcile_environment to repair/resume it in place, "
+                    "add_cluster_node/scale_environment to expand it, or rebuild_environment "
+                    "to recreate it with a new topology."
                 )
 
         nodes = int(resolved.get("nodes", 3))
@@ -838,12 +847,18 @@ class LabOrchestrator:
         resolved: dict[str, Any],
         workspace: str,
         nodes: int,
+        *,
+        occupied_override: list[ipaddress.IPv4Network] | None = None,
     ) -> None:
         """Resolve an exact, non-overlapping network geometry into the plan."""
         mode = str(resolved.get("network_mode", STANDARD_NETWORK_MODE)).strip().lower()
         resolved["network_mode"] = mode
 
-        occupied = self._occupied_ipv4_networks()
+        occupied = (
+            list(occupied_override)
+            if occupied_override is not None
+            else self._occupied_ipv4_networks()
+        )
         supplied_uplink = str(resolved.get("uplink_cidr", "") or "").strip()
         if supplied_uplink:
             uplink_network = self._validate_plane_cidr(supplied_uplink, 200 - 9, "uplink_cidr")
@@ -1062,7 +1077,7 @@ except Exception:
             if added_nodes <= 0:
                 raise ValueError(
                     f"Scale target must be greater than the current {current_nodes} nodes; "
-                    "safe downscale is not implemented"
+                    "use reconcile_environment to repair in place or rebuild_environment to shrink"
                 )
 
         if current_nodes + added_nodes > 50:
@@ -1109,6 +1124,149 @@ except Exception:
             storage_pool=str(spec["lxd_storage_pool"]),
         )
         return topology, environment
+
+    def _resolve_reconcile_plan(self, parameters: dict[str, Any]) -> EnvironmentSnapshot:
+        """Resolve approval-bound state identity for an in-place repair/resume."""
+        workspace = str(parameters.get("workspace", ""))
+        if not workspace.endswith("_microcloud") and self.cluster_verifier.workspace_exists(
+            f"{workspace}_microcloud"
+        ):
+            workspace = f"{workspace}_microcloud"
+            parameters["workspace"] = workspace
+        spec = self.cluster_verifier.deployment_spec(workspace)
+        if not spec:
+            raise ValueError(
+                f"Workspace '{workspace}' predates versioned deployment specs and cannot "
+                "be reconciled automatically."
+            )
+        state = self.cluster_verifier.workspace_state(workspace)
+        if not state or not state.get("state_lineage"):
+            raise ValueError(f"Workspace '{workspace}' has no readable Terraform state identity")
+        spec_nodes = int(spec.get("node_count", 0) or 0)
+        if spec_nodes < 3:
+            raise ValueError(f"Workspace '{workspace}' has invalid saved node_count={spec_nodes}")
+        return EnvironmentSnapshot(
+            workspace=workspace,
+            state_lineage=str(state["state_lineage"]),
+            state_serial=int(state["state_serial"]),
+            current_nodes=int(state.get("current_nodes", spec_nodes) or spec_nodes),
+            target_nodes=spec_nodes,
+            storage_pool=str(spec.get("lxd_storage_pool", "default")),
+        )
+
+    def _effective_capacity_for_rebuild(
+        self,
+        state: dict[str, Any],
+        workspace: str,
+        spec: dict[str, Any],
+        policy: Literal["strict", "lab-overcommit"] = STRICT_CAPACITY_POLICY,
+    ) -> CapacitySnapshot:
+        """Credit resources currently held by the target workspace back into rebuild budget."""
+        prefix = workspace.replace("_", "-")
+        reclaimed_active_cpu = 0
+        reclaimed_active_ram_mb = 0
+        for env in state.get("environments") or []:
+            if isinstance(env, dict) and env.get("name") == prefix:
+                active_nodes = int(env.get("active_nodes", 0) or 0)
+                node_cpu = int(env.get("node_cpu", 0) or 0)
+                node_ram_mb = round(float(env.get("node_ram_gb", 0) or 0) * 1024)
+                reclaimed_active_cpu = active_nodes * node_cpu
+                reclaimed_active_ram_mb = active_nodes * node_ram_mb
+                break
+
+        old_nodes = int(spec.get("node_count", 0) or 0)
+        old_root = int(spec.get("root_disk_gib", 0) or 0)
+        old_ceph = int(spec.get("ceph_disk_gib", 0) or 0)
+        old_osds = int(spec.get("ceph_disks_per_node", 1) or 1)
+        old_local = int(spec.get("local_disk_gib", 0) or 0)
+        reclaimed_storage_gib = old_nodes * (old_root + old_osds * old_ceph + old_local)
+
+        adjusted_state = dict(state)
+        adjusted_state["consumed_cpu"] = max(
+            int(state.get("consumed_cpu", 0) or 0) - reclaimed_active_cpu, 0
+        )
+        adjusted_state["consumed_ram_mb"] = max(
+            int(state.get("consumed_ram_mb", 0) or 0) - reclaimed_active_ram_mb, 0
+        )
+        adjusted_state["ram_available_mb"] = min(
+            int(state.get("ram_total_mb", 0) or 0),
+            int(state.get("ram_available_mb", 0) or 0) + reclaimed_active_ram_mb,
+        )
+        pool = str(spec.get("lxd_storage_pool") or state.get("primary_pool") or "default")
+        if pool == state.get("primary_pool", "default"):
+            adjusted_state["storage_available_gib"] = (
+                int(state.get("storage_available_gib", 0) or 0) + reclaimed_storage_gib
+            )
+        return self._capacity_snapshot(adjusted_state, storage_pool=pool, policy=policy)
+
+    def _occupied_ipv4_networks_excluding_workspace(
+        self,
+        workspace: str,
+        spec: dict[str, Any],
+    ) -> list[ipaddress.IPv4Network]:
+        """Return occupied host/LXD networks, excluding subnets owned solely by `workspace`."""
+        owned_tokens = {
+            str(spec.get(key) or "").strip()
+            for key in ("uplink_cidr", "ovn_underlay_cidr", "ceph_network_cidr")
+            if spec.get(key)
+        }
+        owned_nets: list[ipaddress.IPv4Network] = []
+        for token in owned_tokens:
+            try:
+                net = ipaddress.ip_network(token, strict=False)
+                if isinstance(net, ipaddress.IPv4Network):
+                    owned_nets.append(net)
+            except ValueError:
+                pass
+        return [
+            net
+            for net in self._occupied_ipv4_networks()
+            if not any(net == owned for owned in owned_nets)
+        ]
+
+    def _resolve_rebuild_plan(
+        self,
+        parameters: dict[str, Any],
+    ) -> tuple[dict[str, Any], TopologySpec, CapacitySnapshot, EnvironmentSnapshot]:
+        """Resolve teardown + fresh deployment geometry for an existing workspace."""
+        resolved = dict(parameters)
+        workspace = str(resolved.get("workspace", "")).strip()
+        if not workspace.endswith("_microcloud") and self.cluster_verifier.workspace_exists(
+            f"{workspace}_microcloud"
+        ):
+            workspace = f"{workspace}_microcloud"
+            resolved["workspace"] = workspace
+
+        nodes = int(resolved.get("nodes", 3))
+        environment = self._workspace_snapshot(workspace, target_nodes=nodes)
+        spec = self.cluster_verifier.deployment_spec(workspace) or {}
+        prefix = str(spec.get("user_prefix") or workspace.removesuffix("_microcloud") or "lab")
+        resolved["user_prefix"] = prefix
+        resolved.setdefault("scenario", "custom")
+
+        state = self._collect_host_state(force=True)
+        capacity = self._effective_capacity_for_rebuild(state, workspace, spec)
+        recommendation = self._size_topology(resolved, capacity)
+        for name, value in recommendation.deployment_parameters().items():
+            resolved.setdefault(name, value)
+        resolved.pop("workload_description", None)
+        resolved.pop("dataset_size_gib", None)
+        resolved["storage_pool"] = capacity.storage_pool
+        resolved["resource_namespace"] = self._resource_namespace(workspace)
+
+        occupied = self._occupied_ipv4_networks_excluding_workspace(workspace, spec)
+        self._resolve_network_parameters(resolved, workspace, nodes, occupied_override=occupied)
+
+        topology = TopologySpec(
+            **{
+                **recommendation.topology.model_dump(),
+                "network_mode": resolved["network_mode"],
+                "uplink_cidr": resolved.get("uplink_cidr"),
+                "ovn_underlay_cidr": resolved.get("ovn_underlay_cidr"),
+                "ceph_network_cidr": resolved.get("ceph_network_cidr"),
+            }
+        )
+        return resolved, topology, capacity, environment
 
     def _workspace_snapshot(self, workspace: str, target_nodes: int) -> EnvironmentSnapshot:
         """Read exact workspace identity for a destructive lifecycle plan."""
@@ -1317,15 +1475,25 @@ except Exception:
         policy = plan.capacity.policy if plan.capacity is not None else STRICT_CAPACITY_POLICY
         try:
             current_state = self._collect_host_state(force=True)
-            current_plan = plan.model_copy(
-                update={
-                    "capacity": self._capacity_snapshot(
-                        current_state,
-                        storage_pool,
-                        policy=policy,
-                    )
-                }
-            )
+            if plan.action == "rebuild_environment" and plan.environment is not None:
+                rebuild_spec = self.cluster_verifier.deployment_spec(plan.environment.workspace) or {}
+                rebuilt_cap = self._effective_capacity_for_rebuild(
+                    current_state,
+                    plan.environment.workspace,
+                    rebuild_spec,
+                    policy=policy,
+                )
+                current_plan = plan.model_copy(update={"capacity": rebuilt_cap})
+            else:
+                current_plan = plan.model_copy(
+                    update={
+                        "capacity": self._capacity_snapshot(
+                            current_state,
+                            storage_pool,
+                            policy=policy,
+                        )
+                    }
+                )
         except RuntimeError as exc:
             return PlanValidation(
                 valid=False,
@@ -1515,6 +1683,8 @@ except Exception:
         """Return structured evidence after operations that should form a cluster."""
         if plan.action not in {
             "deploy_microcloud",
+            "reconcile_environment",
+            "rebuild_environment",
             "add_cluster_node",
             "scale_environment",
         }:
@@ -1527,7 +1697,7 @@ except Exception:
             workspace = str(plan.parameters.get("workspace", ""))
 
         expected_nodes = None
-        if plan.action == "deploy_microcloud" and plan.topology is not None:
+        if plan.action in {"deploy_microcloud", "rebuild_environment"} and plan.topology is not None:
             expected_nodes = plan.topology.nodes
         if plan.environment is not None:
             expected_nodes = plan.environment.target_nodes
@@ -1577,6 +1747,8 @@ except Exception:
         summary = self._truncate_text(tool_result.strip(), 1200)
         if action in (
             "deploy_microcloud",
+            "reconcile_environment",
+            "rebuild_environment",
             "delete_environment",
             "scale_environment",
             "add_cluster_node",
@@ -1671,6 +1843,16 @@ except Exception:
             for keyword in ("lab", "environment", "cluster", "microcloud", "all", "_microcloud")
         ):
             return "manage_environment_power"
+        if any(
+            keyword in text
+            for keyword in ("reconcile", "repair", "resume", "fix cluster", "complete setup")
+        ):
+            return "reconcile_environment"
+        if any(
+            keyword in text
+            for keyword in ("rebuild", "recreate", "shrink", "downscale", "fewer nodes")
+        ):
+            return "rebuild_environment"
         if any(
             keyword in text
             for keyword in ("add node", "add nodes", "join node", "join nodes", "expand cluster")
@@ -2437,12 +2619,44 @@ except Exception:
         },
         "delete_environment": {
             "workspace",
+            "include_cluster_manager",
             "expected_state_lineage",
             "expected_state_serial",
             "expected_current_nodes",
             "expected_target_nodes",
         },
         "list_environments": set(),
+        "reconcile_environment": {
+            "workspace",
+            "expected_state_lineage",
+            "expected_state_serial",
+            "expected_current_nodes",
+            "expected_target_nodes",
+        },
+        "rebuild_environment": {
+            "workspace",
+            "scenario",
+            "nodes",
+            "sizing_tier",
+            "node_cpu",
+            "node_memory_mb",
+            "root_disk_gib",
+            "ceph_disk_gib",
+            "ceph_disks_per_node",
+            "local_disk_gib",
+            "storage_pool",
+            "network_mode",
+            "uplink_cidr",
+            "ovn_underlay_cidr",
+            "ceph_network_cidr",
+            "resource_namespace",
+            "user_prefix",
+            "ssh_key",
+            "expected_state_lineage",
+            "expected_state_serial",
+            "expected_current_nodes",
+            "expected_target_nodes",
+        },
         "scale_environment": {
             "workspace",
             "target_nodes",
@@ -2483,6 +2697,8 @@ except Exception:
                 "install_inference_snap": self.config.install_inference_script,
                 "deploy_microcloud": self.config.deploy_microcloud_script,
                 "delete_environment": self.config.cleanup_microcloud_script,
+                "reconcile_environment": self.config.reconcile_microcloud_script,
+                "rebuild_environment": self.config.rebuild_microcloud_script,
                 "list_environments": self.config.list_environments_script,
                 "scale_environment": self.config.scale_microcloud_script,
                 "add_cluster_node": self.config.add_cluster_node_script,
@@ -2520,6 +2736,8 @@ except Exception:
             logger.info(f"Running: {' '.join(cmd)}")
             capture_only = action in (
                 "deploy_microcloud",
+                "reconcile_environment",
+                "rebuild_environment",
                 "delete_environment",
                 "scale_environment",
                 "add_cluster_node",
@@ -2533,6 +2751,8 @@ except Exception:
             output_lines: list[str] = []
             status_label = {
                 "deploy_microcloud": "Deployment",
+                "reconcile_environment": "Reconciliation",
+                "rebuild_environment": "Rebuild",
                 "delete_environment": "Cleanup",
                 "scale_environment": "Scaling",
                 "add_cluster_node": "Node Addition",
@@ -2686,7 +2906,7 @@ except Exception:
         if not tool_result:
             return "(no output)"
 
-        if action in ("deploy_microcloud", "scale_environment"):
+        if action in ("deploy_microcloud", "rebuild_environment", "reconcile_environment", "scale_environment"):
             access_details = self._extract_deployment_access_details(tool_result)
             if len(tool_result) > deploy_tail_chars:
                 compact = (

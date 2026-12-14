@@ -15,6 +15,8 @@ MUTATING_ACTIONS = frozenset(
         "install_inference_snap",
         "deploy_microcloud",
         "delete_environment",
+        "reconcile_environment",
+        "rebuild_environment",
         "scale_environment",
         "add_cluster_node",
         "manage_environment_power",
@@ -327,7 +329,7 @@ class PlanValidator:
         errors: list[str] = []
         warnings: list[str] = list(plan.warnings)
 
-        if plan.action == "deploy_microcloud":
+        if plan.action in {"deploy_microcloud", "rebuild_environment"}:
             if plan.topology is None:
                 errors.append("Deployment plan is missing a fully resolved topology.")
             if plan.capacity is None:
@@ -336,6 +338,17 @@ class PlanValidator:
                 if plan.topology.nodes < 3:
                     errors.append("Deployment topology must contain at least 3 nodes.")
                 self._validate_capacity(plan.topology, plan.capacity, errors)
+            if plan.action == "rebuild_environment":
+                if plan.environment is None:
+                    errors.append("Rebuild plan is missing an exact environment state snapshot.")
+                elif plan.topology is not None and plan.environment.target_nodes != plan.topology.nodes:
+                    errors.append("Rebuild target_nodes does not match the resolved topology.")
+
+        if plan.action == "reconcile_environment":
+            if plan.environment is None:
+                errors.append("Reconcile plan is missing an exact environment state snapshot.")
+            elif plan.environment.current_nodes != plan.environment.target_nodes:
+                errors.append("Reconcile plan must preserve the current node count.")
 
         if plan.action == "add_cluster_node":
             add_nodes = self._as_int(plan.parameters.get("add_nodes"), default=1)
@@ -359,10 +372,12 @@ class PlanValidator:
                     )
 
         if plan.action == "delete_environment":
-            if plan.environment is None:
-                errors.append("Deletion plan is missing an exact environment state snapshot.")
-            elif plan.environment.target_nodes != 0:
-                errors.append("Deletion plan must target zero nodes.")
+            workspace = str(plan.parameters.get("workspace", "")).strip()
+            if workspace != "all":
+                if plan.environment is None:
+                    errors.append("Deletion plan is missing an exact environment state snapshot.")
+                elif plan.environment.target_nodes != 0:
+                    errors.append("Deletion plan must target zero nodes.")
 
         if plan.action == "scale_environment":
             target_nodes = self._as_int(plan.parameters.get("target_nodes"), default=0)
@@ -373,6 +388,8 @@ class PlanValidator:
 
         if plan.action in {
             "delete_environment",
+            "reconcile_environment",
+            "rebuild_environment",
             "scale_environment",
             "add_cluster_node",
             "verify_cluster_health",

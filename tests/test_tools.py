@@ -136,4 +136,32 @@ def test_new_demo_and_ops_tools_validate_parameters_and_exclude_training_modes()
     )[0]
 
     assert validate_tool_parameters("manage_package_cache", {"action": "warm"})[0]
+    assert validate_tool_parameters("manage_package_cache", {"action": "purge"})[0]
+
+
+def test_reconcile_rebuild_and_delete_all_tool_schemas() -> None:
+    assert validate_tool_parameters("reconcile_environment", {"workspace": "demo_microcloud"})[0]
+    assert not validate_tool_parameters("reconcile_environment", {})[0]
+
+    assert validate_tool_parameters(
+        "rebuild_environment",
+        {
+            "workspace": "demo_microcloud",
+            "nodes": 3,
+            "network_mode": "fully-segregated-4nic",
+        },
+    )[0]
+    assert not validate_tool_parameters(
+        "rebuild_environment",
+        {"workspace": "demo_microcloud", "nodes": 2},
+    )[0]
+    assert not validate_tool_parameters(
+        "rebuild_environment",
+        {"workspace": "demo_microcloud", "nodes": 3, "sizing_tier": "custom", "node_cpu": 2},
+    )[0]
+
+    assert validate_tool_parameters(
+        "delete_environment",
+        {"workspace": "all", "include_cluster_manager": True},
+    )[0]
 

@@ -94,6 +94,8 @@ source "${SCRIPT_DIR}/versions_lib.sh"
 load_lab_versions "${REPO_ROOT}/versions.env"
 # shellcheck source=pkg_cache.sh
 source "${SCRIPT_DIR}/pkg_cache.sh"
+# shellcheck source=verify_network_planes.sh
+source "${SCRIPT_DIR}/verify_network_planes.sh"
 
 LXD_PREFIX="${WORKSPACE//_/-}"
 INITIATOR_NODE="${LXD_PREFIX}-node-1"
@@ -302,6 +304,10 @@ tofu plan -input=false -parallelism=1 -out="${PLAN_FILE}" \
 tofu apply -auto-approve -parallelism=1 "${PLAN_FILE}"
 
 log_success "New VMs provisioned"
+
+verify_microcloud_network_planes \
+    "${WORKSPACE}" "${NEW_TOTAL}" "$(( CURRENT_NODES + 1 ))" \
+    "${SPEC_NETWORK_MODE}" "${SPEC_OVN_UNDERLAY_CIDR}" "${SPEC_CEPH_NETWORK_CIDR}"
 
 # Stage cached snaps onto newly added VMs before Ansible runs.
 # Reference serial markers lxd_ceph--disk--$index and lxd_local--disk remain enforced by microcloud.yml.

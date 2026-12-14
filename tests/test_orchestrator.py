@@ -1714,3 +1714,91 @@ def test_validation_failure_includes_deterministic_capacity_recovery_hints(confi
     assert "manage_environment_power(workspace='old_demo_microcloud', action='stop')" in message
 
 
+def test_reconcile_and_rebuild_and_delete_all_plans_resolve_safely(config) -> None:
+    orchestrator = LabOrchestrator(config)
+    orchestrator.cluster_verifier.workspace_exists = lambda ws: ws == "demo_microcloud"
+    orchestrator.cluster_verifier.workspace_state = lambda _ws: {
+        "state_lineage": "lineage-demo",
+        "state_serial": 11,
+        "current_nodes": 5,
+        "storage_pool": "default",
+    }
+    orchestrator.cluster_verifier.deployment_spec = lambda _ws: {
+        "user_prefix": "demo",
+        "node_count": 5,
+        "node_cpu": 4,
+        "node_memory_mb": 8192,
+        "root_disk_gib": 40,
+        "ceph_disk_gib": 50,
+        "ceph_disks_per_node": 1,
+        "local_disk_gib": 0,
+        "lxd_storage_pool": "default",
+        "network_mode": "standard-2nic",
+        "uplink_cidr": "172.30.55.0/24",
+    }
+
+    # Host currently has only 8 GiB free RAM because the 5-node demo cluster consumes 40 GiB.
+    constrained_state = {
+        **host_state(),
+        "cpu_cores": 12,
+        "consumed_cpu": 20,
+        "ram_total_mb": 48 * 1024,
+        "ram_available_mb": 8 * 1024,
+        "consumed_ram_mb": 40 * 1024,
+        "storage_available_gib": 100,
+        "environments": [
+            {
+                "name": "demo-microcloud",
+                "nodes": 5,
+                "node_cpu": 4,
+                "node_ram_gb": 8,
+                "total_cpu": 20,
+                "total_ram_gb": 40,
+                "active_nodes": 5,
+                "stopped_nodes": 0,
+            }
+        ],
+    }
+    orchestrator._collect_host_state = lambda force=False: constrained_state
+    orchestrator._occupied_ipv4_networks = lambda: [ipaddress.ip_network("172.30.55.0/24")]
+
+    # 1. Reconcile plan binds state identity and preserves 5 -> 5 nodes
+    reconcile_plan = orchestrator._build_execution_plan(
+        "reconcile_environment",
+        {"workspace": "demo"},
+        "Repair demo cluster",
+        "",
+    )
+    assert reconcile_plan.parameters["workspace"] == "demo_microcloud"
+    assert reconcile_plan.parameters["expected_state_lineage"] == "lineage-demo"
+    assert reconcile_plan.environment is not None
+    assert reconcile_plan.environment.current_nodes == 5
+    assert reconcile_plan.environment.target_nodes == 5
+    assert orchestrator.plan_validator.validate(reconcile_plan).valid
+
+    # 2. Rebuild plan credits old 5-node cluster resources back so shrinking 5 -> 3 fits!
+    rebuild_plan = orchestrator._build_execution_plan(
+        "rebuild_environment",
+        {"workspace": "demo_microcloud", "nodes": 3, "network_mode": "fully-segregated-4nic"},
+        "Shrink to 3 nodes and switch to 4-NIC",
+        "",
+    )
+    assert rebuild_plan.environment is not None
+    assert rebuild_plan.environment.current_nodes == 5
+    assert rebuild_plan.environment.target_nodes == 3
+    assert rebuild_plan.topology is not None
+    assert rebuild_plan.topology.network_mode == "fully-segregated-4nic"
+    assert orchestrator.plan_validator.validate(rebuild_plan).valid
+    assert orchestrator._revalidate_approved_plan(rebuild_plan).valid
+
+    # 3. Delete-all plan builds without single-workspace state snapshot
+    delete_all_plan = orchestrator._build_execution_plan(
+        "delete_environment",
+        {"workspace": "all", "include_cluster_manager": True},
+        "Delete everything",
+        "",
+    )
+    assert delete_all_plan.environment is None
+    assert orchestrator.plan_validator.validate(delete_all_plan).valid
+
+

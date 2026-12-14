@@ -201,16 +201,18 @@ name `demo_microcloud`.
 | To do this | Type |
 |---|---|
 | Check host & network readiness | `Run a preflight check on this host.` |
-| Pre-warm base images & snaps | `Warm the download cache for faster deployments.` |
-| See your labs & Web UI URLs | `List my MicroCloud environments.` |
+| Pre-warm or purge download cache | `Warm the download cache.` / `Purge the download cache.` |
+| See labs, OVN ranges & logins | `List my MicroCloud environments.` |
 | Check health | `Check the health of demo_microcloud.` |
+| Repair / resume interrupted lab | `Reconcile demo_microcloud.` |
 | Stop or start an environment | `Stop demo_microcloud to free RAM.` / `Start demo_microcloud.` |
 | Add a member | `Add one node to demo_microcloud.` |
 | Grow to a size | `Scale demo_microcloud to five nodes.` |
+| Shrink or switch 2-NIC / 4-NIC | `Rebuild demo_microcloud with 3 nodes and 4-NIC networking.` |
 | Deploy a 2-Site DR demo | `Deploy a 2-site MicroCloud DR demo.` |
 | Reset DR demo after failover | `Reset the DR demo.` |
 | Deploy Cluster Manager & enroll | `Deploy Cluster Manager.` / `Enroll demo_microcloud in Cluster Manager.` |
-| Delete a lab | `Delete demo_microcloud.` |
+| Delete one or all labs | `Delete demo_microcloud.` / `Delete all MicroCloud environments.` |
 | Get a size suggestion | `Recommend a three-node lab for this machine.` |
 | Ask a question | `Explain how MicroCeph stores data in my lab.` |
 
